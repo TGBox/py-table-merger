@@ -10,6 +10,7 @@ src_dir = os.path.abspath(os.path.join(current_dir, ".."))
 if src_dir not in sys.path:
     sys.path.insert(0, src_dir)
 
+import ctypes
 import datetime
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -18,6 +19,22 @@ import src.constants as constants
 import src.table_io as table_io
 from src.patient_record import patient_record_export
 from src.lemniscus import lemniscus_export
+
+
+def resource_path(relative_path: str) -> str:
+    """Liefert den absoluten Pfad zu einer gebündelten Ressource (lokal oder PyInstaller-_MEIPASS)."""
+    base_dir = getattr(sys, "_MEIPASS", os.path.abspath(os.path.join(src_dir, "..")))
+    return os.path.join(base_dir, relative_path)
+
+
+def _set_windows_app_id(app_id: str = "data-al.CommaChameleon") -> None:
+    """Setzt die Windows-AppUserModelID, damit die Taskleiste das eigene App-Icon nutzt."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        except Exception:
+            pass
+
 
 class RenameColumnsDialog(tk.Toplevel):
     def __init__(self, parent, columns):
@@ -185,6 +202,13 @@ class TableMergerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Datenbank Export Merger")
+        icon_path = resource_path(os.path.join("assets", "CommaChameleon.ico"))
+        if os.path.exists(icon_path):
+            try:
+                self.root.iconbitmap(default=icon_path)
+                self.root.iconbitmap(icon_path)
+            except tk.TclError:
+                pass
         # Calculating the offset to center the window in the primary screen.
         screen_width = self.root.winfo_screenwidth()
         screen_height = self.root.winfo_screenheight()
@@ -612,6 +636,7 @@ class TableMergerApp:
 
 
 if __name__ == "__main__":
+    _set_windows_app_id()
     root = tk.Tk()
     app = TableMergerApp(root)
     root.mainloop()

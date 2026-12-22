@@ -19,7 +19,7 @@ import tkinter as tk
 import pandas as pd
 
 # JETZT kannst du die Klassen direkt aus dem Paket importieren:
-from table_merger.py_table_merger import TableMergerApp, RenameColumnsDialog
+from table_merger.py_table_merger import TableMergerApp, RenameColumnsDialog, resource_path
 
 class TestTableMergerApp(unittest.TestCase):
     def setUp(self):
@@ -370,6 +370,23 @@ class TestTableMergerApp(unittest.TestCase):
         self.app.export_patient_record()
         mock_warn.assert_called_once()
         mock_save.assert_not_called()
+
+    def test_icon_resource_path_and_window_icon(self):
+        """Icon-Pfad funktioniert lokal und unter PyInstaller (_MEIPASS); Fenster-Icon ist gesetzt."""
+        rel_icon = os.path.join("assets", "CommaChameleon.ico")
+        local_icon = resource_path(rel_icon)
+        self.assertTrue(os.path.exists(local_icon))
+
+        with patch.object(sys, "_MEIPASS", r"C:\fake_mei", create=True):
+            self.assertEqual(resource_path(rel_icon), os.path.join(r"C:\fake_mei", rel_icon))
+
+        if sys.platform == "win32":
+            import ctypes
+            self.root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            wm_geticon = 0x007F
+            self.assertTrue(ctypes.windll.user32.SendMessageW(hwnd, wm_geticon, 0, 0))
+            self.assertTrue(ctypes.windll.user32.SendMessageW(hwnd, wm_geticon, 1, 0))
 
 if __name__ == "__main__":
     unittest.main()

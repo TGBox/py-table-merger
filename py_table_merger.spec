@@ -19,7 +19,7 @@ a = Analysis(
     ['src\\table_merger\\py_table_merger.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets\CommaChameleon.ico', 'assets')],
+    datas=[('assets/CommaChameleon.ico', 'assets')],
     hiddenimports=['xlsxwriter', 'openpyxl'],
     hookspath=[],
     hooksconfig={},
@@ -49,5 +49,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets\CommaChameleon.ico'],
+    icon=['assets/CommaChameleon.ico'],
 )
