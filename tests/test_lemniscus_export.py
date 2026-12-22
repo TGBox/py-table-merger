@@ -271,6 +271,41 @@ class TestLemniscusExport(PatientRecordTestBase):
         self.assertEqual(result.missing_required, {"Termine": {"Beginn": 1}})
         self.assertTrue(any("Pflichtfeld" in h and "Beginn" in h for h in result.hints))
 
+    def test_import_rules_limits(self):
+        """Grenzwerte sind erlaubt, leere Werte kein Verstoß; gemeldet wird die Excel-Zeile."""
+        sheets = {
+            "Akten": pd.DataFrame({"Diagnose": ["x" * 250, "x" * 251, None, "ROM < 90°"]}),
+            "Termine": pd.DataFrame({"Diagnose": [None, "a > b", "ok", None, None],
+                                     "Dauer": [10, 840, 9, 841, None]}),
+        }
+        found = [(sheet, rows) for sheet, _, rows in lx.check_import_rules(sheets)]
+        self.assertEqual(found, [("Akten", [3]), ("Akten", [5]), ("Termine", [3]), ("Termine", [4, 5])])
+
+    def test_import_rules_reported_but_not_changed(self):
+        long_diagnosis = "Zustand nach OP < 6 Wochen " + "x" * 250
+        write_csv(self.folder, "rezepte", [
+            {"id": "Z1", "patienten_id": "P1", "rezeptnr": "152", "datum": "2025-12-20",
+             "diagnose": long_diagnosis, "icd10_1": None, "icd10_2": None},
+        ])
+        path = os.path.join(self.folder, "events.csv")
+        with open(path, encoding="utf-8") as f:
+            content = f.read().replace('"2026-01-05 10:40:00";"20";"KG"', '"2026-01-05 10:40:00";"5";"KG"')
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        result = self.export()
+        wb = openpyxl.load_workbook(self.out)
+        dauer = [r for s, p, r in result.rule_violations if p.startswith("Dauer")][0]
+        self.assertEqual([wb["Termine"].cell(r, 4).value for r in dauer], [5])  # Zeilennummer stimmt
+        akten = [r for s, p, r in result.rule_violations if s == "Akten"]
+        self.assertEqual(len(akten), 2)  # zu lang + Sonderzeichen
+        self.assertEqual(wb["Akten"].cell(akten[0][0], 11).value, long_diagnosis)  # unverändert
+        self.assertTrue(any("Dauer nicht zwischen 10 und 840" in h for h in result.hints))
+
+    def test_import_rule_hint_is_shortened(self):
+        result = lx.LemniscusResult("x.xlsx", rule_violations=[("Termine", "Problem", list(range(2, 17)))])
+        self.assertIn("15x Problem", result.hints[0])
+        self.assertIn("10, 11 und 5 weitere", result.hints[0])
+
     def test_result_hints(self):
         result = self.export()
         self.assertEqual(result.sheet_counts["Termine"], 2)
