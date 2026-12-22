@@ -36,7 +36,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='py_table_merger',
+    name='CommaChameleon',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
