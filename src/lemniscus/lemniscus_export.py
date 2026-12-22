@@ -72,6 +72,12 @@ REQUIRED_COLUMNS = {
 }
 FILLED_HEADERS = {(sheet, col) for sheet, cols in REQUIRED_COLUMNS.items() for col in cols}
 
+# Importregeln aus den Zellkommentaren der Vorlage
+MAX_DIAGNOSIS_LEN = 250
+FORBIDDEN_DIAGNOSIS_CHARS = "<>"
+MIN_DURATION, MAX_DURATION = 10, 840  # Minuten
+MAX_ROWS_IN_HINT = 10  # mehr Zeilennummern passen nicht sinnvoll in die Meldung
+
 # Feste Werte
 FILE_TYPE = "Patient"
 COUNTRY = "DE"
@@ -103,6 +109,7 @@ class LemniscusResult:
     skipped_events: int = 0            # Termine ohne (bekannten) Patienten
     missing_required: dict = field(default_factory=dict)  # Blatt -> {Pflichtspalte: Anzahl leerer Zeilen}
     unparsed_recipients: list = field(default_factory=list)  # Akte-Nummern mit unklarem Rechnungsempfänger
+    rule_violations: list = field(default_factory=list)  # [(Blatt, Beschreibung, [Excel-Zeilen])]
 
     @property
     def hints(self) -> list:
@@ -112,6 +119,11 @@ class LemniscusResult:
             for col, count in cols.items():
                 hints.append(f"{sheet}: {count} Zeile(n) ohne Pflichtfeld \u201e{col}\u201c \u2013 "
                              "werden beim Import ggf. abgelehnt.")
+        for sheet, problem, rows in self.rule_violations:
+            shown = ", ".join(map(str, rows[:MAX_ROWS_IN_HINT]))
+            more = f" und {len(rows) - MAX_ROWS_IN_HINT} weitere" if len(rows) > MAX_ROWS_IN_HINT else ""
+            hints.append(f"{sheet}: {len(rows)}x {problem} \u2013 bitte vor dem Import korrigieren "
+                         f"(Excel-Zeile {shown}{more}).")
         if self.skipped_events:
             hints.append(f"{self.skipped_events} Termine ohne bekannten Patienten wurden übersprungen.")
         if self.unparsed_recipients:
@@ -589,7 +601,8 @@ def export_lemniscus(folder: str, out_path: str) -> LemniscusResult:
     return LemniscusResult(out_path=out_path, sheet_counts=counts,
                            missing_tables=[m for m in missing if m in needed],
                            skipped_events=skipped, unparsed_recipients=unclear,
-                           missing_required=check_required(sheets))
+                           missing_required=check_required(sheets),
+                           rule_violations=check_import_rules(sheets))
 
 
 def check_required(sheets: dict) -> dict:
@@ -603,4 +616,39 @@ def check_required(sheets: dict) -> dict:
         gaps = {c: n for c, n in gaps.items() if n}
         if gaps:
             result[sheet] = gaps
+    return result
+
+
+def check_import_rules(sheets: dict) -> list:
+    """Prüft Diagnose und Termindauer gegen die Importregeln der Vorlage.
+
+    Es wird nur gemeldet, nicht verändert (Diagnosen nicht stillschweigend kürzen).
+    Leere Werte sind hier kein Fehler; fehlende Pflichtfelder meldet check_required().
+    Gibt [(Blatt, Beschreibung, [Excel-Zeilen])] zurück."""
+    def too_long(v):
+        return len(str(v)) > MAX_DIAGNOSIS_LEN
+
+    def has_forbidden_chars(v):
+        return any(c in str(v) for c in FORBIDDEN_DIAGNOSIS_CHARS)
+
+    def bad_duration(v):
+        return not MIN_DURATION <= v <= MAX_DURATION
+
+    long_text = f"Diagnose länger als {MAX_DIAGNOSIS_LEN} Zeichen"
+    chars_text = "Diagnose mit unzulässigem Zeichen (< oder >)"
+    rules = [
+        (SHEET_FILES, "Diagnose", long_text, too_long),
+        (SHEET_FILES, "Diagnose", chars_text, has_forbidden_chars),
+        (SHEET_EVENTS, "Diagnose", long_text, too_long),
+        (SHEET_EVENTS, "Diagnose", chars_text, has_forbidden_chars),
+        (SHEET_EVENTS, "Dauer", f"Dauer nicht zwischen {MIN_DURATION} und {MAX_DURATION} Minuten", bad_duration),
+    ]
+    result = []
+    for sheet, column, problem, is_bad in rules:
+        if sheet not in sheets:
+            continue
+        # Zeile 1 ist die Kopfzeile, die Daten beginnen in Excel-Zeile 2
+        rows = [i for i, v in enumerate(sheets[sheet][column], start=2) if _val(v) is not None and is_bad(v)]
+        if rows:
+            result.append((sheet, problem, rows))
     return result

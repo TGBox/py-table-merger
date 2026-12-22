@@ -79,7 +79,7 @@ Technisch nutzen beide Exporte dieselbe Pipeline mit zwei Profilen (`PROFILE_REC
 
 ## 🔄 Lemniscus Export
 
-Überführt den Ordner mit allen CSV-Tabellen in das Importformat der Kundenvorlage (`tests/fixtures/lemniscus/akten-vorlage.xlsx`): Blätter, Spalten, Reihenfolge, Kopf-Formatierung, Spaltenbreiten und Zelltypen (Wahrheitswerte, `dd.mm.yyyy`, `dd.mm.yyyy hh:mm`, Text) wie in der Vorlage. Blau hinterlegte Kopfzellen der Vorlage gelten als Pflichtfelder; leere Pflichtfelder werden nach dem Export gemeldet.
+Überführt den Ordner mit allen CSV-Tabellen in das Importformat der Kundenvorlage (`tests/fixtures/lemniscus/akten-vorlage.xlsx`): Blätter, Spalten, Reihenfolge, Kopf-Formatierung, Spaltenbreiten und Zelltypen (Wahrheitswerte, `dd.mm.yyyy`, `dd.mm.yyyy hh:mm`, Text) wie in der Vorlage. Blau hinterlegte Kopfzellen der Vorlage gelten als Pflichtfelder; leere Pflichtfelder werden nach dem Export gemeldet. Ebenso gemeldet (mit Excel-Zeile, aber nicht verändert) werden Diagnosen über 250 Zeichen oder mit `<`/`>` sowie Termindauern außerhalb von 10–840 Minuten.
 
 | Blatt | Quelle | Zuordnung |
 |---|---|---|
