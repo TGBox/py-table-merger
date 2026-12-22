@@ -16,7 +16,7 @@ if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
 from src.lemniscus import lemniscus_export as lx
-from test_patient_record_export import PatientRecordTestBase, write_csv
+from tests.test_patient_record_export import PatientRecordTestBase, write_csv
 
 TEMPLATE = os.path.join(current_dir, "fixtures", "lemniscus", "akten-vorlage.xlsx")
 
