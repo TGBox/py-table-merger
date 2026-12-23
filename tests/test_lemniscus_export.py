@@ -16,6 +16,7 @@ if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
 from src.lemniscus import lemniscus_export as lx
+from src.lemniscus import protocol
 from tests.test_patient_record_export import PatientRecordTestBase, write_csv
 
 TEMPLATE = os.path.join(current_dir, "fixtures", "lemniscus", "akten-vorlage.xlsx")
@@ -311,6 +312,157 @@ class TestLemniscusExport(PatientRecordTestBase):
         self.assertEqual(result.sheet_counts["Termine"], 2)
         self.assertEqual(result.skipped_events, 1)
         self.assertTrue(any("übersprungen" in h for h in result.hints))
+
+
+class TestProtocol(PatientRecordTestBase):
+    """Protokolldatei: jede Auffälligkeit einzeln, mit Fundstelle im Export."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = os.path.join(self.folder, "lemniscus.xlsx")
+
+    def change(self, table, row_id, **values):
+        """Ändert Felder eines Datensatzes (neue Spalten werden ergänzt)."""
+        path = os.path.join(self.folder, f"{table}.csv")
+        df = pd.read_csv(path, sep=";", dtype=str)
+        for column, value in values.items():
+            if column not in df:
+                df[column] = None
+            df[column] = df[column].astype(object)
+            df.loc[df["id"] == row_id, column] = value
+        df.to_csv(path, sep=";", index=False)
+
+    def export(self):
+        self.result = lx.export_lemniscus(self.folder, self.out)
+        self.workbook = openpyxl.load_workbook(self.out)
+        return {name: pd.read_excel(self.result.protocol_path, sheet_name=name, dtype=object)
+                for name in (protocol.SHEET_REVIEW, protocol.SHEET_INFO)}
+
+    def find(self, df, sheet, field, source_id):
+        found = df[(df["Blatt"] == sheet) & (df["Feld"] == field) & (df["Quell-ID"] == source_id)]
+        self.assertEqual(len(found), 1, f"{sheet}/{field}/{source_id}: {len(found)} Treffer")
+        return found.iloc[0]
+
+    def exported(self, entry, column):
+        """Wert der Exportdatei an der im Protokoll genannten Stelle."""
+        ws = self.workbook[entry["Blatt"]]
+        col = next(c.column for c in ws[1] if c.value == column)
+        return ws.cell(entry["Excel-Zeile"], col).value
+
+    def test_file_next_to_export(self):
+        self.export()
+        self.assertEqual(self.result.protocol_path, os.path.join(self.folder, "lemniscus_Protokoll.xlsx"))
+        wb = openpyxl.load_workbook(self.result.protocol_path)
+        self.assertEqual(wb.sheetnames, ["Übersicht", "Prüfliste", "Zur Kenntnis"])
+        self.assertEqual([c.value for c in wb["Prüfliste"][1]], protocol.COLUMNS)
+        self.assertTrue(any("lemniscus_Protokoll.xlsx" in h for h in self.result.hints))
+        self.assertEqual(self.result.review_count, wb["Prüfliste"].max_row - 1)
+
+    def test_patient_fields(self):
+        self.change("patienten", "P1", p_anrede="Divers", p_telge="nur abends", p_handy="880332",
+                    p_plz="1010", p_street="Weg 17", p_hausnummer="7")
+        self.change("patienten", "P2", p_birth="24.12.1950")
+        frames = self.export()
+        review, info = frames[protocol.SHEET_REVIEW], frames[protocol.SHEET_INFO]
+        for field in ("Geschlecht", "Telefon Büro", "Telefon Mobil", "Land", "Straße"):
+            entry = self.find(review, "Akten", field, "P1")
+            self.assertEqual((entry["Nachname"], entry["Akte Nummer"]), ("Öztürk", 2))
+            self.assertEqual(self.exported(entry, "Nachname"), "Öztürk")
+        self.assertIn("Datumsformat", self.find(review, "Akten", "Geburtsdatum", "P2")["Hinweis"])
+        phone = self.find(info, "Akten", "Telefon Privat", "P1")  # planmäßig -> nicht in der Prüfliste
+        self.assertEqual((phone["Originalwert"], phone["Wert im Export"]), ("0351 123", "+49351123"))
+
+    def test_birth_date_before_1900(self):
+        entry = self.find(self.export()[protocol.SHEET_REVIEW], "Akten", "Geburtsdatum", "P2")
+        self.assertEqual((entry["Art"], entry["Originalwert"]), (protocol.ERROR, "1890-12-24"))
+        self.assertIsNone(self.exported(entry, "Geburtsdatum"))
+
+    def test_event_fields_point_to_the_right_row(self):
+        self.change("events", "E1", title=None, duration="20.5", wahrgenommen="vielleicht", resource="R9")
+        self.change("events", "E2", start="kaputt", duration=None)
+        review = self.export()[protocol.SHEET_REVIEW]
+        self.assertEqual(self.find(review, "Termine", "Terminbezeichnung", "E1")["Wert im Export"], "Termin")
+        entry = self.find(review, "Termine", "Dauer", "E1")
+        self.assertEqual((entry["Originalwert"], self.exported(entry, "Dauer")), ("20.5", 20))
+        self.find(review, "Termine", "Wahrgenommen", "E1")
+        self.find(review, "Termine", "Anmerkungen (Therapeut)", "E1")
+        start = self.find(review, "Termine", "Beginn", "E2")  # nur ein Eintrag trotz leerem Pflichtfeld
+        self.assertEqual((start["Art"], start["Originalwert"]), (protocol.ERROR, "kaputt"))
+        self.assertIsNone(self.exported(start, "Beginn"))
+        self.assertIn("Pflichtfeld", self.find(review, "Termine", "Dauer", "E2")["Hinweis"])
+
+    def test_import_rules_and_prescription_links(self):
+        write_csv(self.folder, "rezepte", [
+            {"id": "Z1", "patienten_id": "P1", "rezeptnr": "152", "datum": "2025-12-20",
+             "diagnose": "ROM < 90", "icd10_1": None, "icd10_2": None},
+            {"id": "Z2", "patienten_id": "P1", "rezeptnr": "153", "datum": "2025-12-01",
+             "diagnose": None, "icd10_1": "M54.2", "icd10_2": None}])
+        write_csv(self.folder, "rezepte_events", [
+            {"id": "1", "patienten_id": "P1", "events_id": "E1", "rezepte_id": "Z1"},
+            {"id": "2", "patienten_id": "P1", "events_id": "E1", "rezepte_id": "Z2"},
+            {"id": "3", "patienten_id": "P1", "events_id": "E2", "rezepte_id": "Z-FEHLT"}])
+        review = self.export()[protocol.SHEET_REVIEW]
+        hints = review[(review["Blatt"] == "Termine") & (review["Quell-ID"] == "E1")]["Hinweis"].tolist()
+        self.assertEqual(len(hints), 2)
+        self.assertTrue(any("unzulässigem Zeichen" in h for h in hints))
+        self.assertTrue(any("2 Verordnungen" in h for h in hints))
+        self.assertIn("nicht im Export", self.find(review, "Termine", "Diagnose", "E2")["Hinweis"])
+        self.assertEqual(self.exported(self.find(review, "Akten", "Diagnose", "P1"), "Diagnose"), "ROM < 90")
+
+    def test_skipped_entries(self):
+        self.change("events", "E1", patient_id="P-GELOESCHT")
+        self.change("history", "N1", refid="P-GELOESCHT")
+        frames = self.export()
+        review, info = frames[protocol.SHEET_REVIEW], frames[protocol.SHEET_INFO]
+        skipped = review[review["Art"] == protocol.SKIPPED]
+        self.assertEqual(sorted(zip(skipped["Blatt"], skipped["Quell-ID"])),
+                         [("Notizen", "E1"), ("Notizen", "N1"), ("Termine", "E1")])
+        self.assertTrue(skipped["Excel-Zeile"].isna().all())
+        self.assertIn("05.01.2026 10:20 KG", skipped["Eintrag"].tolist())
+        # Blocker und Praxisnotizen sind planmäßig nicht enthalten
+        self.assertEqual(sorted(info[info["Art"] == protocol.SKIPPED]["Quell-ID"]), ["E3", "N2"])
+
+    def test_notes(self):
+        self.change("kartei_content", "C1", content="weiß nicht")
+        self.change("kartei_content", "C2", kartei_property_id="Q-FEHLT")
+        review = self.export()[protocol.SHEET_REVIEW]
+        truncated = self.find(review, "Notizen", "Text", "Z1")  # Therapiebericht mit 40.000 Zeichen
+        self.assertIn("40000 Zeichen", truncated["Hinweis"])
+        self.assertTrue(self.exported(truncated, "Text").endswith(lx.table_io.TRUNCATION_NOTE))
+        self.assertIn("Frage nicht im Export", self.find(review, "Notizen", "Text", "H1")["Hinweis"])
+        self.find(review, "Notizen", "Text (Frage „Rauchen Sie?“)", "H1")
+
+    def test_recipient_issues(self):
+        def issues(value):
+            parsed = lx.parse_recipient(value)
+            unclear = parsed.pop("_unklar", False)
+            return " ".join(lx._recipient_issues(value, parsed, unclear))
+        address = '"plz":"1","ort":"X","strassepostfach":"Y 1"'
+        person = '{"anrede":"Herr","name":"Muster Max",' + address + '}'
+        self.assertEqual(issues(f"[{person}]"), "")
+        self.assertEqual(issues("Max Muster\nWeg 1\n12345 Ort"), "")
+        self.assertIn("2 Empfänger", issues(f"[{person},{person}]"))
+        self.assertIn("nicht eindeutig", issues(person.replace("Muster Max", "von Muster Max")))
+        self.assertIn("als Firma", issues(person.replace("Herr", "Familie")))
+        self.assertIn("nicht lesbar", issues('[{"name":'))
+        self.assertIn("Adresse nicht erkannt", issues("Tochter zahlt"))
+        self.assertIn("keine Rechnungsdaten", issues("[{}]"))
+
+    def test_locked_file_writes_nothing(self):
+        """Ist das alte Protokoll noch geöffnet, bleibt auch der Export unverändert."""
+        from unittest.mock import patch
+        self.export()
+        before = os.path.getmtime(self.out)
+        real_open = open
+
+        def locked(path, *args, **kwargs):
+            if str(path).endswith("_Protokoll.xlsx"):
+                raise PermissionError(13, "Permission denied", path)
+            return real_open(path, *args, **kwargs)
+        with patch("builtins.open", locked), self.assertRaises(PermissionError) as ctx:
+            lx.export_lemniscus(self.folder, self.out)
+        self.assertTrue(ctx.exception.filename.endswith("_Protokoll.xlsx"))
+        self.assertEqual(os.path.getmtime(self.out), before)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,9 @@ import pandas as pd
 import xlsxwriter
 
 import src.table_io as table_io
+from src.lemniscus.protocol import (
+    ADJUSTED, ERROR, SHEET_REVIEW, SKIPPED, Protocol, Source, protocol_path, write_protocol,
+)
 from src.patient_record import patient_record_export as pr
 
 # --------------------------------------------------------------------------- #
@@ -110,11 +113,16 @@ class LemniscusResult:
     missing_required: dict = field(default_factory=dict)  # Blatt -> {Pflichtspalte: Anzahl leerer Zeilen}
     unparsed_recipients: list = field(default_factory=list)  # Akte-Nummern mit unklarem Rechnungsempfänger
     rule_violations: list = field(default_factory=list)  # [(Blatt, Beschreibung, [Excel-Zeilen])]
+    protocol_path: str = ""            # Protokolldatei neben dem Export
+    review_count: int = 0              # Einträge auf dem Blatt "Prüfliste"
 
     @property
     def hints(self) -> list:
         """Hinweise für die Erfolgsmeldung in der Oberfläche."""
         hints = []
+        if self.protocol_path:
+            hints.append(f"Protokoll: {self.review_count} Einträge zur manuellen Prüfung in "
+                         f"\u201e{os.path.basename(self.protocol_path)}\u201c (gleicher Ordner).")
         for sheet, cols in self.missing_required.items():
             for col, count in cols.items():
                 hints.append(f"{sheet}: {count} Zeile(n) ohne Pflichtfeld \u201e{col}\u201c \u2013 "
@@ -271,6 +279,199 @@ def parse_recipient(value) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Protokoll: Quellwert und Ergebnis vergleichen (ändert selbst nichts)
+# --------------------------------------------------------------------------- #
+def _log_date(log, sheet, source, field, raw, result):
+    raw = _val(raw)
+    if raw is None:
+        return
+    if result is None:
+        ts = pd.to_datetime(raw, errors="coerce", format="mixed")
+        reason = "Datum nicht lesbar" if pd.isna(ts) else "Datum vor 1900 (in Excel nicht darstellbar)"
+        log.add(sheet, source, ERROR, field, f"{reason} \u2013 Feld bleibt leer.", raw)
+    elif not re.match(r"\d{4}-\d{2}-\d{2}", str(raw)):
+        log.add(sheet, source, ADJUSTED, field,
+                "Unübliches Datumsformat \u2013 Tag und Monat könnten vertauscht sein.", raw, result)
+
+
+def _log_bool(log, sheet, source, field, raw):
+    raw = _val(raw)
+    if raw is not None and str(raw).strip().lower() not in pr._YES | pr._NO:
+        log.add(sheet, source, ADJUSTED, field, "Unbekannter Ja/Nein-Wert \u2013 als \u201eNein\u201c gewertet.",
+                raw, "Nein")
+
+
+def _log_phone(log, source, field, raw, result):
+    raw = _val(raw)
+    if raw is None:
+        return
+    if re.fullmatch(r"\d+", result):
+        log.add(SHEET_FILES, source, ADJUSTED, field,
+                "Telefonnummer ohne Vorwahl \u2013 keine Ländervorwahl ergänzt.", raw, result)
+    elif not re.fullmatch(r"\+\d+", result):
+        log.add(SHEET_FILES, source, ERROR, field,
+                "Nicht als Telefonnummer erkannt \u2013 unverändert übernommen.", raw, result)
+    elif result.startswith("+490"):
+        log.add(SHEET_FILES, source, ERROR, field,
+                "Telefonnummer enthält nach +49 noch eine 0 \u2013 vermutlich nicht wählbar.", raw, result)
+    elif result != raw:
+        log.add(SHEET_FILES, source, ADJUSTED, field, "In das internationale Format umgewandelt.",
+                raw, result, info=True)
+
+
+def _log_street(log, source, r, result):
+    street, number = _val(r.get("p_street")), _val(r.get("p_hausnummer"))
+    if number is None:
+        return
+    raw = f"Straße: {street or ''} | Hausnummer: {number}"
+    if street is None:
+        log.add(SHEET_FILES, source, ERROR, "Straße", "Hausnummer ohne Straße.", raw, result)
+    elif result == str(street):
+        rest = str(street).rstrip()[:-len(str(number))]
+        if rest and not rest[-1].isspace():  # "Weg 17" + "7": Endung zufällig gleich?
+            log.add(SHEET_FILES, source, ADJUSTED, "Straße",
+                    "Hausnummer nicht angehängt, weil die Straße bereits so endet \u2013 bitte vergleichen.",
+                    raw, result)
+        else:
+            log.add(SHEET_FILES, source, ADJUSTED, "Straße",
+                    "Hausnummer stand bereits in der Straße und wurde nicht doppelt angehängt.",
+                    raw, result, info=True)
+
+
+def _recipient_issues(text, parsed, unclear) -> list:
+    """Gründe, warum die Aufteilung des Rechnungsempfängers geprüft werden sollte."""
+    if not parsed:
+        return ["Rechnungsempfänger nicht auswertbar \u2013 keine Rechnungsdaten übernommen."]
+    issues = []
+    if unclear:
+        issues.append("Adresse nicht erkannt.")
+    data = None
+    if text.startswith(("[", "{")):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            issues.append("Angabe nicht lesbar (ungültiges JSON), als Freitext behandelt.")
+    if isinstance(data, list):
+        if len(data) > 1:
+            issues.append(f"{len(data)} Empfänger hinterlegt, nur der erste wurde übernommen.")
+        data = data[0] if data else None
+    if isinstance(data, dict):
+        name = _val(data.get("name")) or _val(data.get("vorname"))
+        salutation = _val(data.get("anrede"))
+        if not name:
+            issues.append("Kein Name hinterlegt.")
+        elif salutation in ("Herr", "Frau"):
+            if len(str(name).split()) != 2:
+                issues.append("Aufteilung in Vor- und Nachname nicht eindeutig.")
+        elif salutation != "Institution":
+            issues.append(f"Anrede \u201e{salutation or 'leer'}\u201c \u2013 Name wurde als Firma übernommen.")
+        if any(k not in parsed for k in ("Rechnung Straße", "Rechnung PLZ", "Rechnung Stadt")):
+            issues.append("Anschrift unvollständig.")
+    else:
+        if len(text.splitlines()[0].split()) != 2:
+            issues.append("Aufteilung in Vor- und Nachname nicht eindeutig.")
+        if not unclear and "Rechnung Straße" not in parsed:
+            issues.append("Anschrift unvollständig.")
+    return issues
+
+
+def _log_recipient(log, source, raw, parsed, unclear):
+    raw = _val(raw)
+    if raw is None:
+        return
+    issues = _recipient_issues(str(raw).strip(), parsed, unclear)
+    new = ", ".join(f"{k.replace('Rechnung ', '')}: {v}" for k, v in parsed.items())
+    log.add(SHEET_FILES, source, ADJUSTED, "Rechnungsempfänger",
+            " ".join(issues) or "Auf die Rechnung-Spalten aufgeteilt.", raw, new, info=not issues)
+
+
+def _log_icd_fallback(log, sheet, source, rezept_row, result):
+    if result and _val(rezept_row.get("diagnose")) is None:
+        log.add(sheet, source, ADJUSTED, "Diagnose", "Kein Diagnosetext in der Verordnung \u2013 ICD-10-Code verwendet.",
+                None, result, info=True)
+
+
+def _log_file(log, source, r, row):
+    """Blatt "Akten": alle Felder, die nicht 1:1 aus der Quelle stammen."""
+    _log_date(log, SHEET_FILES, source, "Geburtsdatum", r.get("p_birth"), row["Geburtsdatum"])
+    salutation = _val(r.get("p_anrede"))
+    if salutation and row["Geschlecht"] is None:
+        log.add(SHEET_FILES, source, ADJUSTED, "Geschlecht",
+                "Geschlecht aus der Anrede nicht ableitbar \u2013 Feld bleibt leer.", salutation)
+    for column, field in (("p_tel", "Telefon Privat"), ("p_telge", "Telefon Büro"), ("p_handy", "Telefon Mobil")):
+        _log_phone(log, source, field, r.get(column), row[field])
+    _log_street(log, source, r, row["Straße"])
+    plz = _val(r.get("p_plz"))
+    if plz and not re.fullmatch(r"\d{5}", str(plz)):
+        log.add(SHEET_FILES, source, ADJUSTED, "Land",
+                "PLZ ist nicht fünfstellig, Land wurde trotzdem auf \u201eDE\u201c gesetzt \u2013 Anschrift im Ausland?",
+                f"PLZ: {plz}", row["Land"])
+
+
+def _log_event(log, source, r, row, linked, rx, therapists):
+    """Blatt "Termine": Ersatzwerte, Mehrdeutigkeiten und nicht auflösbare Bezüge."""
+    def note(kind, field, text, old=None, new=None, info=False):
+        log.add(SHEET_EVENTS, source, kind, field, text, old, new, info)
+
+    if _val(r.get("title")) is None:
+        note(ADJUSTED, "Terminbezeichnung", "Bezeichnung fehlte \u2013 Standardbezeichnung eingesetzt.",
+             None, row["Terminbezeichnung"])
+    _log_date(log, SHEET_EVENTS, source, "Beginn", r.get("start"), row["Beginn"])
+    raw = _val(r.get("duration"))
+    number = pd.to_numeric(raw, errors="coerce")
+    if row["Dauer"] is None:
+        if raw is not None:
+            note(ERROR, "Dauer", "Dauer nicht lesbar und nicht aus Beginn/Ende berechenbar \u2013 Feld bleibt leer.", raw)
+    elif raw is None or pd.isna(number):
+        note(ADJUSTED, "Dauer", "Dauer fehlte oder war nicht lesbar \u2013 aus Beginn und Ende berechnet.",
+             raw, row["Dauer"])
+    elif number != row["Dauer"]:
+        note(ADJUSTED, "Dauer", "Dauer auf ganze Minuten abgerundet.", raw, row["Dauer"])
+    for column, field in (("wahrgenommen", "Wahrgenommen"), ("abgerechnet", "Fertig bearbeitet"),
+                          ("abgesagt", "Anmerkungen (Abgesagt)"),
+                          ("nicht_wahrgenommen", "Anmerkungen (Nicht erschienen)"),
+                          ("hausbesuch", "Anmerkungen (Hausbesuch)")):
+        _log_bool(log, SHEET_EVENTS, source, field, r.get(column))
+    resource = _val(r.get("resource"))
+    if resource is not None and not _val(therapists.get(resource)):
+        note(ADJUSTED, "Anmerkungen (Therapeut)", "Therapeut nicht im Export enthalten \u2013 Angabe fehlt.", resource)
+    if linked and rx is None:
+        note(ERROR, "Diagnose", "Zugeordnete Verordnung nicht im Export enthalten \u2013 Diagnose fehlt.",
+             "Verordnungs-ID: " + ", ".join(map(str, linked)))
+    elif len(linked) > 1:
+        note(ADJUSTED, "Diagnose", f"{len(linked)} Verordnungen zugeordnet, nur eine wurde übernommen.",
+             "Verordnungs-ID: " + ", ".join(map(str, linked)), f"Verordnung {_val(rx.get('rezeptnr')) or rx['id']}")
+    if rx is not None:
+        _log_icd_fallback(log, SHEET_EVENTS, source, rx, row["Diagnose"])
+
+
+def _log_finished_sheets(log, sheets):
+    """Prüfungen auf den fertigen Blättern: Pflichtfelder, Importregeln, Excel-Zellgrenze."""
+    for sheet, cols in REQUIRED_COLUMNS.items():
+        for col in cols:
+            for row, value in enumerate(sheets[sheet][col], start=2):
+                if _val(value) is None and not log.has_error(sheet, row, col):
+                    log.add_for_row(sheet, row, ERROR, col, "Pflichtfeld ist leer \u2013 Import lehnt die Zeile ggf. ab.")
+    for sheet, column, problem, rows in _rule_findings(sheets):
+        for row in rows:
+            log.add_for_row(sheet, row, ERROR, column, f"{problem} \u2013 unverändert übernommen, bitte korrigieren.",
+                            sheets[sheet][column].iloc[row - 2], sheets[sheet][column].iloc[row - 2])
+    for sheet, df in sheets.items():
+        for col in df.columns:
+            for row, value in enumerate(df[col], start=2):
+                if isinstance(value, str) and len(value) > table_io.MAX_EXCEL_CELL_LEN:
+                    log.add_for_row(sheet, row, ADJUSTED, col,
+                                    f"Text gekürzt: {len(value)} Zeichen, Excel erlaubt höchstens "
+                                    f"{table_io.MAX_EXCEL_CELL_LEN} je Zelle.", value)
+
+
+def _event_label(r) -> str:
+    start = to_datetime_value(r.get("start"), with_time=True)
+    when = f"{start:%d.%m.%Y %H:%M}" if start else _val(r.get("start"))
+    return " ".join(str(x) for x in (when, _val(r.get("title"))) if x) or None
+
+
+# --------------------------------------------------------------------------- #
 # Blätter
 # --------------------------------------------------------------------------- #
 def file_numbers(tables) -> dict:
@@ -280,6 +481,7 @@ def file_numbers(tables) -> dict:
 
 
 def _latest_diagnosis_by_patient(tables) -> dict:
+    """Patienten-ID -> neueste Verordnungs-Zeile mit Diagnosetext oder ICD-10-Code."""
     if "rezepte" not in tables:
         return {}
     z = tables["rezepte"].copy()
@@ -287,22 +489,33 @@ def _latest_diagnosis_by_patient(tables) -> dict:
     z = z.sort_values("__sort", kind="stable")
     result = {}
     for _, row in z.iterrows():
-        text = diagnosis_text(row)
-        if text:
-            result[row["patienten_id"]] = text  # spätere Verordnungen überschreiben frühere
+        if diagnosis_text(row):
+            result[row["patienten_id"]] = row  # spätere Verordnungen überschreiben frühere
     return result
 
 
-def build_files(tables, numbers) -> tuple:
+def build_files(tables, numbers, log=None) -> tuple:
     """Blatt "Akten". Gibt (DataFrame, [Nummern mit unklarem Rechnungsempfänger]) zurück."""
+    log = log or Protocol()
     p = tables["patienten"].drop_duplicates("id")
+    for idx, r in tables["patienten"][tables["patienten"].duplicated("id")].iterrows():
+        log.add(SHEET_FILES, Source("patienten", idx, r["id"], numbers[r["id"]]), SKIPPED, None,
+                "Datensatz-ID mehrfach vorhanden \u2013 nur der erste Datensatz wurde übernommen.",
+                " ".join(str(x) for x in (_val(r.get("p_vname")), _val(r.get("p_name"))) if x))
     diagnoses = _latest_diagnosis_by_patient(tables)
     rows, unclear = [], []
-    for _, r in p.iterrows():
+    for idx, r in p.iterrows():
         nr = numbers[r["id"]]
+        source = Source("patienten", idx, r["id"], nr)
         recipient = parse_recipient(r.get("rechnungsempfaenger"))
-        if recipient.pop("_unklar", False):
+        is_unclear = recipient.pop("_unklar", False)
+        if is_unclear:
             unclear.append(nr)
+        _log_recipient(log, source, r.get("rechnungsempfaenger"), recipient, is_unclear)
+        rx = diagnoses.get(r["id"])
+        diagnosis = diagnosis_text(rx) if rx is not None else None
+        if rx is not None:
+            _log_icd_fallback(log, SHEET_FILES, source, rx, diagnosis)
         salutation = str(_val(r.get("p_anrede")) or "").strip().lower()
         row = {
             "Nummer": nr,
@@ -312,7 +525,7 @@ def build_files(tables, numbers) -> tuple:
             "Geburtsdatum": to_datetime_value(r.get("p_birth"), with_time=False),
             "Geschlecht": GENDER_BY_SALUTATION.get(salutation),
             "Firmenkontakt": False,
-            "Diagnose": diagnoses.get(r["id"]),
+            "Diagnose": diagnosis,
             "Straße": street_with_number(r.get("p_street"), r.get("p_hausnummer")),
             "PLZ": _val(r.get("p_plz")),
             "Stadt": _val(r.get("p_ort")),
@@ -324,41 +537,53 @@ def build_files(tables, numbers) -> tuple:
             "Aktiv": True,
             "Status": ACTIVE_STATUS,
             **recipient,
+            "__source": source,
         }
+        _log_file(log, source, r, row)
         rows.append(row)
-    df = pd.DataFrame(rows, columns=FILE_COLUMNS).sort_values("Nummer", kind="stable")
+    df = pd.DataFrame(rows, columns=FILE_COLUMNS + ["__source"]).sort_values("Nummer", kind="stable")
+    log.set_rows(SHEET_FILES, df.pop("__source"))
     return df.reset_index(drop=True), sorted(unclear)
 
 
-def _event_prescriptions(tables) -> dict:
-    """Termin-ID -> Verordnungs-Zeile (erste zugeordnete Verordnung)."""
+def _event_prescriptions(tables) -> tuple:
+    """(Termin-ID -> Verordnungs-Zeile der ersten zugeordneten Verordnung,
+    Termin-ID -> [alle zugeordneten Verordnungs-IDs])."""
     if "rezepte_events" not in tables or "rezepte" not in tables:
-        return {}
+        return {}, {}
     rx = {row["id"]: row for _, row in tables["rezepte"].iterrows()}
     re_ = tables["rezepte_events"].dropna(subset=["events_id"])
-    result = {}
+    result, linked = {}, {}
     for ev, rid in zip(re_["events_id"], re_["rezepte_id"]):
+        if _val(rid) is not None and rid not in linked.setdefault(ev, []):
+            linked[ev].append(rid)
         if ev not in result and rid in rx:
             result[ev] = rx[rid]
-    return result
+    return result, linked
 
 
-def build_events(tables, numbers) -> tuple:
+def build_events(tables, numbers, log=None) -> tuple:
     """Blatt "Termine". Gibt (DataFrame, Anzahl übersprungener Termine ohne bekannten Patienten) zurück."""
+    log = log or Protocol()
     if "events" not in tables:
         return pd.DataFrame(columns=EVENT_COLUMNS), 0
     e = tables["events"]
     therapists = {}
     if "resources" in tables:
         therapists = dict(zip(tables["resources"]["id"], tables["resources"]["name"]))
-    prescriptions = _event_prescriptions(tables)
+    prescriptions, linked = _event_prescriptions(tables)
 
     rows, skipped = [], 0
-    for _, r in e.iterrows():
+    for idx, r in e.iterrows():
         pid = _val(r.get("patient_id"))
+        source = Source("events", idx, r["id"], numbers.get(pid), _event_label(r))
         if pid is None:
-            continue  # Blocker wie "Flexzeit" – keine Akte
+            # Blocker wie "Flexzeit" – keine Akte
+            log.add(SHEET_EVENTS, source, SKIPPED, None, "Termin ohne Patient (z. B. Blocker).", info=True)
+            continue
         if pid not in numbers:
+            log.add(SHEET_EVENTS, source, SKIPPED, None,
+                    "Patient nicht im Export enthalten (vermutlich gelöscht).", f"Patienten-ID: {pid}")
             skipped += 1
             continue
         rx = prescriptions.get(r["id"])
@@ -384,7 +609,7 @@ def build_events(tables, numbers) -> tuple:
             end = to_datetime_value(r.get("end"), with_time=True)
             if start and end and end > start:
                 duration = (end - start).total_seconds() // 60
-        rows.append({
+        row = {
             "Akte Nummer": numbers[pid],
             "Terminbezeichnung": _val(r.get("title")) or DEFAULT_EVENT_TITLE,
             "Beginn": start,
@@ -395,69 +620,92 @@ def build_events(tables, numbers) -> tuple:
             "Fertig bearbeitet": to_bool(r.get("abgerechnet")),
             "Anmerkungen": "\n".join(notes) or None,
             "__sort": str(_val(r.get("start")) or ""),
-        })
-    df = pd.DataFrame(rows, columns=EVENT_COLUMNS + ["__sort"])
+            "__source": source,
+        }
+        _log_event(log, source, r, row, linked.get(r["id"], []), rx, therapists)
+        rows.append(row)
+    df = pd.DataFrame(rows, columns=EVENT_COLUMNS + ["__sort", "__source"])
     df = df.sort_values(["Akte Nummer", "__sort"], kind="stable").drop(columns="__sort")
+    log.set_rows(SHEET_EVENTS, df.pop("__source"))
     return df.reset_index(drop=True), skipped
 
 
-def build_notes(tables, numbers) -> pd.DataFrame:
+def build_notes(tables, numbers, log=None) -> pd.DataFrame:
     """Blatt "Notizen": Termindokumentation, Notizen, Befunde, Therapieberichte, Fragebögen."""
+    log = log or Protocol()
     notes = []
 
-    def add(pid, title, when, text):
-        text = _val(text)
-        if pid in numbers and text is not None:
+    def make_source(table, idx, row, pid, title, when):
+        moment = to_datetime_value(when, with_time=True)
+        shown = f"{moment:%d.%m.%Y %H:%M}" if moment else _val(when)
+        return Source(table, idx, row["id"], numbers.get(pid), " ".join(str(x) for x in (shown, title) if x))
+
+    def add(table, idx, row, pid, title, when, text, no_patient_is_normal=False):
+        text, pid = _val(text), _val(pid)
+        source = make_source(table, idx, row, pid, title, when)
+        if pid is None:
+            log.add(SHEET_NOTES, source, SKIPPED, None, "Kein Patient zugeordnet.", text, info=no_patient_is_normal)
+        elif pid not in numbers:
+            log.add(SHEET_NOTES, source, SKIPPED, None,
+                    f"Patient nicht im Export enthalten (vermutlich gelöscht), Patienten-ID: {pid}", text)
+        elif text is None:
+            log.add(SHEET_NOTES, source, SKIPPED, "Text", "Eintrag ohne Inhalt.")
+        else:
+            moment = to_datetime_value(when, with_time=True)
+            _log_date(log, SHEET_NOTES, source, "Zeitpunkt", when, moment)
             notes.append({"Akte Nummer": numbers[pid], "Titel": title,
-                          "Zeitpunkt": to_datetime_value(when, with_time=True), "Text": str(text),
-                          "__sort": str(_val(when) or "")})
+                          "Zeitpunkt": moment, "Text": str(text),
+                          "__sort": str(_val(when) or ""), "__source": source})
 
     # 1. Termindokumentation (Zeitpunkt = Terminbeginn, wie im Beispiel)
     if "events" in tables:
-        for _, r in tables["events"].iterrows():
+        for idx, r in tables["events"].iterrows():
             keyword, doc = _val(r.get("dok_stichwort")), _val(r.get("dokumentation"))
             if keyword is None and doc is None:
                 continue
             text = "\n\n".join(x for x in [f"Stichwort: {keyword}" if keyword else None, doc] if x)
-            add(_val(r.get("patient_id")), NOTE_TITLE_EVENT_DOC, r.get("start"), text)
+            add("events", idx, r, r.get("patient_id"), NOTE_TITLE_EVENT_DOC, r.get("start"), text)
 
     # 2. Notizen (history) – auch solche an Verordnungen/Terminen, über den Patientenbezug
     if "history" in tables:
         resolver = pr._RefResolver(tables)
         h = tables["history"]
         pids, refs = resolver.apply(h)
-        for (_, r), pid, ref in zip(h.iterrows(), pids, refs):
+        for (idx, r), pid, ref in zip(h.iterrows(), pids, refs):
             title = _val(r.get("stichwort")) or "Notiz"
             parts = [_val(r.get("text"))]
             if ref and ref != "Patient":
                 parts.append(f"(Bezug: {ref})")
             if _val(r.get("bearbeiter")):
                 parts.append(f"Bearbeiter: {r['bearbeiter']}")
-            add(pid, str(title), r.get("datum"), "\n".join(str(p) for p in parts if p))
+            # Notizen zu Praxis o. Ä. haben planmäßig keinen Patienten
+            add("history", idx, r, pid, str(title), r.get("datum"), "\n".join(str(p) for p in parts if p),
+                no_patient_is_normal=_val(r.get("reftable")) not in ("patienten", "rezepte", "events"))
 
     # 3. Befunde aus dem Körperschema
     if "anatomy_patienten" in tables:
         views = {}
         if "anatomy" in tables:
             views = dict(zip(tables["anatomy"]["id"], tables["anatomy"]["name"].map(pr.view_label)))
-        for _, r in tables["anatomy_patienten"].iterrows():
+        for idx, r in tables["anatomy_patienten"].iterrows():
             title = _val(r.get("title"))
             view = views.get(_val(r.get("id_region")))
             text = "\n".join(str(x) for x in [title, f"Ansicht: {view}" if view else None,
                                               _val(r.get("notes"))] if x)
-            add(_val(r.get("id_patient")), f"{NOTE_TITLE_FINDING}: {title}" if title else NOTE_TITLE_FINDING,
-                r.get("timestamp"), text)
+            add("anatomy_patienten", idx, r, r.get("id_patient"),
+                f"{NOTE_TITLE_FINDING}: {title}" if title else NOTE_TITLE_FINDING, r.get("timestamp"), text)
 
     # 4. Therapieberichte aus Verordnungen
     if "rezepte" in tables:
-        for _, r in tables["rezepte"].iterrows():
+        for idx, r in tables["rezepte"].iterrows():
             report = _val(r.get("tp_therapiebericht"))
             if report is None:
                 continue
             nr = _val(r.get("rezeptnr"))
             outcome = _val(r.get("tp_erfolg"))
             text = report + (f"\n\nTherapieerfolg: {outcome}" if outcome else "")
-            add(r["patienten_id"], f"{NOTE_TITLE_REPORT} Verordnung {nr}" if nr else NOTE_TITLE_REPORT,
+            add("rezepte", idx, r, r["patienten_id"],
+                f"{NOTE_TITLE_REPORT} Verordnung {nr}" if nr else NOTE_TITLE_REPORT,
                 _val(r.get("tp_erstellt_am")) or r.get("datum"), text)
 
     # 5. Fragebögen: "Frage: Antwort" je Zeile (direkt über die Patienten-ID zugeordnet)
@@ -473,28 +721,50 @@ def build_notes(tables, numbers) -> pd.DataFrame:
         if "kartei" in tables:
             names = dict(zip(tables["kartei"]["id"], tables["kartei"]["karteiname"]))
         content = tables["kartei_content"]
-        for _, h in tables["kartei_history"].iterrows():
+        for idx, h in tables["kartei_history"].iterrows():
+            kartei = _val(names.get(h.get("kartei_id")))
+            title = f"Fragebogen {kartei}" if kartei else "Fragebogen"
+            source = make_source("kartei_history", idx, h, _val(h.get("patienten_id")), title, h.get("datum"))
             answers = content[content["kartei_history_id"] == h["id"]]
             answers = answers.assign(__o=answers["kartei_property_id"].map(order)).sort_values("__o")
             lines = []
             for prop, val in zip(answers["kartei_property_id"], answers["content"]):
-                if _val(val) is None or prop not in labels:
+                if _val(val) is None:
+                    continue
+                if prop not in labels:
+                    if source.number is not None:
+                        log.add(SHEET_NOTES, source, ADJUSTED, "Text",
+                                "Antwort weggelassen, weil die zugehörige Frage nicht im Export enthalten ist.", val)
                     continue
                 if types.get(prop) == "CHK":
+                    if source.number is not None:
+                        _log_bool(log, SHEET_NOTES, source, f"Text (Frage \u201e{labels[prop]}\u201c)", val)
                     val = "Ja" if to_bool(val) else "Nein"
                 lines.append(f"{labels[prop]}: {val}")
-            kartei = _val(names.get(h.get("kartei_id")))
-            add(_val(h.get("patienten_id")), f"Fragebogen {kartei}" if kartei else "Fragebogen",
-                h.get("datum"), "\n".join(lines))
+            add("kartei_history", idx, h, h.get("patienten_id"), title, h.get("datum"), "\n".join(lines))
 
-    df = pd.DataFrame(notes, columns=NOTE_COLUMNS + ["__sort"])
+    df = pd.DataFrame(notes, columns=NOTE_COLUMNS + ["__sort", "__source"])
     df = df.sort_values(["Akte Nummer", "__sort"], kind="stable").drop(columns="__sort")
+    log.set_rows(SHEET_NOTES, df.pop("__source"))
     return df.reset_index(drop=True)
 
 
-def build_insurance(tables, numbers) -> pd.DataFrame:
+def build_insurance(tables, numbers, log=None) -> pd.DataFrame:
     """Zusatzblatt "Versicherung" (in der Vorlage nicht vorgesehen)."""
+    log = log or Protocol()
     p = tables["patienten"].drop_duplicates("id")
+    sources = []
+    for idx, r in p.iterrows():
+        source = Source("patienten", idx, r["id"], numbers[r["id"]])
+        sources.append(source)
+        until = r.get("p_zuzahlungsbefreit_bis")
+        _log_date(log, SHEET_INSURANCE, source, "Geburtsdatum", r.get("p_birth"),
+                  to_datetime_value(r.get("p_birth"), with_time=False))
+        _log_date(log, SHEET_INSURANCE, source, "Zuzahlungsbefreit bis", until,
+                  to_datetime_value(until, with_time=False))
+        _log_bool(log, SHEET_INSURANCE, source, "Privatversichert", r.get("p_privatversichert"))
+        _log_bool(log, SHEET_INSURANCE, source, "Zuzahlungsbefreit", r.get("p_zuzahlungsbefreit"))
+    log.set_rows(SHEET_INSURANCE, sorted(sources, key=lambda s: s.number))
     df = pd.DataFrame({
         "Akte Nummer": p["id"].map(numbers),
         "Nachname": pr._col(p, "p_name"),
@@ -564,17 +834,20 @@ def _col_index(letters: str) -> int:
     return n - 1
 
 
-def build_lemniscus(tables) -> tuple:
-    """Alle Blätter (Name -> DataFrame) + Zusatzinfos für das Ergebnis."""
+def build_lemniscus(tables, log=None) -> tuple:
+    """Alle Blätter (Name -> DataFrame) + Zusatzinfos für das Ergebnis.
+    Auffälligkeiten je Eintrag landen im übergebenen Protokoll."""
+    log = log or Protocol()
     numbers = file_numbers(tables)
-    files, unclear = build_files(tables, numbers)
-    events, skipped = build_events(tables, numbers)
+    files, unclear = build_files(tables, numbers, log)
+    events, skipped = build_events(tables, numbers, log)
     sheets = {
         SHEET_FILES: files,
-        SHEET_NOTES: build_notes(tables, numbers),
+        SHEET_NOTES: build_notes(tables, numbers, log),
         SHEET_EVENTS: events,
-        SHEET_INSURANCE: build_insurance(tables, numbers),
+        SHEET_INSURANCE: build_insurance(tables, numbers, log),
     }
+    _log_finished_sheets(log, sheets)
     return sheets, skipped, unclear
 
 
@@ -591,15 +864,38 @@ def write_lemniscus(sheets: dict, out_path: str) -> dict:
     return {name: len(df) for name, df in sheets.items()}
 
 
+def _ensure_writable(*paths):
+    """PermissionError, bevor etwas geschrieben wird, wenn eine Datei noch in Excel geöffnet ist.
+    So passen Export und Protokoll immer zusammen."""
+    for path in paths:
+        if os.path.exists(path):
+            with open(path, "r+b"):
+                pass
+
+
+def _patient_names(tables) -> dict:
+    """Akte Nummer -> (Nachname, Vorname, Geburtsdatum) für das Protokoll."""
+    ref = pr.patient_reference(tables["patienten"], anonymous=True)
+    return {int(nr): tuple(rest) for nr, *rest in
+            zip(ref[pr.RUNNING_NO_COL], ref["Nachname"], ref["Vorname"], ref["Geburtsdatum"])}
+
+
 def export_lemniscus(folder: str, out_path: str) -> LemniscusResult:
-    """Komplettablauf: Export-Ordner lesen -> Lemniscus-Format bauen -> Excel schreiben."""
+    """Komplettablauf: Export-Ordner lesen -> Lemniscus-Format bauen -> Excel und Protokoll schreiben."""
     tables, missing = pr.load_export_folder(folder)
     needed = {"events", "resources", "rezepte", "rezepte_events", "history",
               "anatomy", "anatomy_patienten", "kartei", "kartei_history", "kartei_content", "pat_property"}
-    sheets, skipped, unclear = build_lemniscus(tables)
+    missing = [m for m in missing if m in needed]
+    log = Protocol()
+    sheets, skipped, unclear = build_lemniscus(tables, log)
+    log_path = protocol_path(out_path)
+    _ensure_writable(out_path, log_path)
+    frames = log.frames(_patient_names(tables), list(sheets))
     counts = write_lemniscus(sheets, out_path)
+    write_protocol(frames, log_path, out_path, folder, missing)
     return LemniscusResult(out_path=out_path, sheet_counts=counts,
-                           missing_tables=[m for m in missing if m in needed],
+                           protocol_path=log_path, review_count=len(frames[SHEET_REVIEW]),
+                           missing_tables=missing,
                            skipped_events=skipped, unparsed_recipients=unclear,
                            missing_required=check_required(sheets),
                            rule_violations=check_import_rules(sheets))
@@ -625,6 +921,11 @@ def check_import_rules(sheets: dict) -> list:
     Es wird nur gemeldet, nicht verändert (Diagnosen nicht stillschweigend kürzen).
     Leere Werte sind hier kein Fehler; fehlende Pflichtfelder meldet check_required().
     Gibt [(Blatt, Beschreibung, [Excel-Zeilen])] zurück."""
+    return [(sheet, problem, rows) for sheet, _, problem, rows in _rule_findings(sheets)]
+
+
+def _rule_findings(sheets: dict) -> list:
+    """Wie check_import_rules(), zusätzlich mit Spalte: [(Blatt, Spalte, Beschreibung, [Excel-Zeilen])]."""
     def too_long(v):
         return len(str(v)) > MAX_DIAGNOSIS_LEN
 
@@ -650,5 +951,5 @@ def check_import_rules(sheets: dict) -> list:
         # Zeile 1 ist die Kopfzeile, die Daten beginnen in Excel-Zeile 2
         rows = [i for i, v in enumerate(sheets[sheet][column], start=2) if _val(v) is not None and is_bad(v)]
         if rows:
-            result.append((sheet, problem, rows))
+            result.append((sheet, column, problem, rows))
     return result
