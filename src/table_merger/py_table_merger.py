@@ -631,7 +631,7 @@ class TableMergerApp:
             lines.append(f"\n{hint}")
         messagebox.showinfo(
             f"{profile.title} erstellt",
-            f"Gespeichert unter:\n{save_path}\n\n" + "\n".join(lines)
+            "Gespeichert unter:\n" + "\n".join(getattr(result, "saved_paths", [save_path])) + "\n\n" + "\n".join(lines)
             + "\n\nHinweis: Die Datei enthält Gesundheitsdaten – nur verschlüsselt weitergeben."
         )
 

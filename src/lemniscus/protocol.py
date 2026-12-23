@@ -81,7 +81,15 @@ class Protocol:
         self._parallel = []
         self.room_names = {}  # Raum -> Therapeut(en)
         self._room_counts = {}
+        self._room_guests = {}  # Raum -> Termine, die eigentlich zu einem anderen Therapeuten gehören
         self._errors = set()  # (Blatt, Tabelle, Index, Feld) mit Art "Fehler"
+
+    def copy(self) -> "Protocol":
+        """Unabhängige Kopie, um für jede Export-Variante getrennt weiterzuschreiben."""
+        other = Protocol()
+        for name, value in vars(self).items():
+            setattr(other, name, value.copy())
+        return other
 
     def add(self, sheet, source, kind, field, note, old=None, new=None, info=False):
         self._entries.append((info, kind, sheet, source, field, note, _display(old), _display(new)))
@@ -102,12 +110,25 @@ class Protocol:
         key = (sheet, source.table, source.index)
         return self._rows.get(self._merged.get(key, key))
 
-    def set_rooms(self, names: dict, counts: dict):
-        self.room_names, self._room_counts = names, counts
+    def set_rooms(self, names: dict, counts: dict, guests: dict):
+        self.room_names, self._room_counts, self._room_guests = names, counts, guests
 
     def add_parallel(self, group, source, therapist, start, end, title, cancelled, own_room, room, solution, reason):
         self._parallel.append((group, source, therapist, start, end, title, cancelled, own_room, room,
                                solution, reason))
+
+    def variant_event_count(self) -> int:
+        """Exportzeilen (zusammengefasste zählen einmal), mit denen die Varianten verschieden umgehen."""
+        found = set()
+        for entry in self._parallel:
+            source, solution = entry[1], entry[9]
+            if "Nicht exportiert" in solution or "Raum eines anderen" in solution:
+                key = ("Termine", source.table, source.index)
+                found.add(self._merged.get(key, key))
+        return len(found)
+
+    def has_variant_solutions(self) -> bool:
+        return self.variant_event_count() > 0
 
     def _parallel_frame(self, patients: dict) -> pd.DataFrame:
         rows = []
@@ -123,6 +144,8 @@ class Protocol:
         for room in sorted(set(self.room_names) | set(self._room_counts)):
             name = self.room_names.get(room)
             hint = None if name else "Gehört keinem Therapeuten, siehe Blatt „Parallele Termine“."
+            if room in self._room_guests:
+                hint = f"davon {self._room_guests[room]} Termine anderer Therapeuten, siehe Blatt „Parallele Termine“."
             rows.append((room, name or "Ausweichraum", self._room_counts.get(room, 0), hint))
         return pd.DataFrame(rows, columns=ROOM_COLUMNS)
 
@@ -155,7 +178,8 @@ class Protocol:
                 SHEET_INFO: self._frame(True, patients, sheet_order)}
 
 
-def write_protocol(frames: dict, path: str, export_path: str, folder: str, missing: list) -> None:
-    notes = [("Gehört zu", os.path.basename(export_path))] + LEGEND
+def write_protocol(frames: dict, path: str, export_path: str, folder: str, missing: list,
+                   info=()) -> None:
+    notes = [("Gehört zu", os.path.basename(export_path)), *info] + LEGEND
     overview = pr.build_overview(frames, missing, os.path.basename(os.path.normpath(folder)), notes)
     pr.write_workbook(frames, overview, path)
