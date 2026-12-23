@@ -342,7 +342,8 @@ class TableMergerApp:
         self.btn_lemniscus.pack(side="left", fill="x", expand=True, padx=(5, 0))
         Tooltip(self.btn_lemniscus, lambda: (
             "Überführt den Ordner mit ALLEN CSV-Tabellen einer Instanz in das Lemniscus-Importformat:\n"
-            "Blätter Akten, Notizen, Termine (wie Kundenvorlage) + Zusatzblatt Versicherung."
+            "Blätter Akten, Notizen, Termine (wie Kundenvorlage) + Zusatzblatt Versicherung.\n"
+            "Daneben entsteht eine Protokolldatei mit allen Fehlern und Anpassungen zur manuellen Prüfung."
         ))
         
         Tooltip(self.dropdown_join, self.get_current_tooltip_text)
@@ -609,10 +610,10 @@ class TableMergerApp:
         self.root.update_idletasks()
         try:
             result = export_func(folder, save_path)
-        except PermissionError:
+        except PermissionError as e:
             messagebox.showerror(
                 "Speichern nicht möglich",
-                f"Die Datei \"{save_path}\" konnte nicht geschrieben werden.\n"
+                f"Die Datei \"{e.filename or save_path}\" konnte nicht geschrieben werden.\n"
                 "Ist sie vielleicht noch in Excel geöffnet?"
             )
             return

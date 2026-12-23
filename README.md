@@ -88,6 +88,16 @@ Technisch nutzen beide Exporte dieselbe Pipeline mit zwei Profilen (`PROFILE_REC
 | Termine | `events`, `resources`, `rezepte_events`, `rezepte` | Bezeichnung, Beginn, Dauer, Diagnose der zugeordneten Verordnung, Raum = 1, Wahrgenommen, Fertig bearbeitet = abgerechnet, Anmerkungen (Abgesagt/Nicht erschienen/Hausbesuch, Therapeut, Verordnung + Termin der Serie, Bemerkung) |
 | Versicherung *(Zusatzblatt)* | `patienten` | Krankenkasse, IK, Versichertennummer, -status, privat, zuzahlungsbefreit (bis) |
 
+**Protokolldatei:** Neben dem Export entsteht immer `<Exportname>_Protokoll.xlsx` (eine vorhandene Datei gleichen Namens wird ersetzt). Jede Auffälligkeit steht in einer eigenen Zeile mit Art (Fehler, Anpassung, Nicht übernommen), Blatt, Excel-Zeile, Patient, Feld, Hinweis, Originalwert, Wert im Export und Quell-ID:
+
+| Blatt | Inhalt |
+|---|---|
+| Übersicht | Anzahl Einträge, Legende, fest gesetzte Werte |
+| Prüfliste | Alles, was manuell geprüft werden sollte (z. B. nicht lesbare Daten, leere Pflichtfelder, verletzte Importregeln, nicht erkannte Telefonnummern, gekürzte Texte, übersprungene Einträge) |
+| Zur Kenntnis | Planmäßige Umwandlungen und Auslassungen (z. B. Telefonformat, ICD-10 statt Diagnosetext, Termine ohne Patient) |
+
+> ⚠️ Auch das Protokoll enthält Gesundheitsdaten und Datenbank-IDs. Es ist nur für die interne Prüfung gedacht.
+
 Nicht übernommen: Termine ohne Patient (z. B. „Flexzeit“), Termine gelöschter Patienten (werden gezählt und gemeldet), Dokumente/Dateien, Rechnungen. Leer bleiben mangels Quelle: Titel, Beruf, Firma, Fax, LKF.
 
 ---
@@ -104,7 +114,8 @@ py_table_merger/
 │   ├── patient_record/
 │   │   └── patient_record_export.py  # Exporte "Patientenakte" und "Patientenübersicht"
 │   ├── lemniscus/
-│   │   └── lemniscus_export.py       # Export "Lemniscus" (Importformat der Kundenvorlage)
+│   │   ├── lemniscus_export.py       # Export "Lemniscus" (Importformat der Kundenvorlage)
+│   │   └── protocol.py               # Prüfprotokoll zum Lemniscus-Export
 │   └── table_merger/
 │       ├── __init__.py
 │       └── py_table_merger.py  # Hauptanwendung (GUI & Logik)
