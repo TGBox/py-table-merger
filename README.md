@@ -87,8 +87,12 @@ Technisch nutzen beide Exporte dieselbe Pipeline mit zwei Profilen (`PROFILE_REC
 | --- | --- | --- |
 | Akten | `patienten`, `rezepte` | Nummer = laufende Nr. (alphabetisch), Geschlecht aus Anrede (Herr → m, Frau → w), Straße + Hausnummer, Land `DE`, Telefon im Format `+49…`, Diagnose = neueste Verordnung (Diagnosetext, sonst ICD-10), Aktiv/Status = aktiv, Rechnung-Spalten aus dem abweichenden Rechnungsempfänger (Freitext oder JSON) |
 | Notizen | `events`, `history`, `anatomy_patienten`, `rezepte`, `kartei_*` | Termindokumentation (Zeitpunkt = Terminbeginn), Notizen, Befunde (Körperschema), Therapieberichte, Fragebögen („Frage: Antwort“) |
-| Termine | `events`, `resources`, `rezepte_events`, `rezepte` | Bezeichnung, Beginn, Dauer, Diagnose der zugeordneten Verordnung, Raum = 1, Wahrgenommen, Fertig bearbeitet = abgerechnet, Anmerkungen (Abgesagt/Nicht erschienen/Hausbesuch, Therapeut, Verordnung + Termin der Serie, Bemerkung) |
+| Termine | `events`, `resources`, `rezepte_events`, `rezepte` | Bezeichnung, Beginn, Dauer, Diagnose der zugeordneten Verordnung, Raum = eigener Raum je Therapeut (siehe unten), Wahrgenommen, Fertig bearbeitet = abgerechnet, Anmerkungen (Abgesagt/Nicht erschienen/Hausbesuch, Therapeut, Verordnung + Termin der Serie, Bemerkung) |
 | Versicherung *(Zusatzblatt)* | `patienten` | Krankenkasse, IK, Versichertennummer, -status, privat, zuzahlungsbefreit (bis) |
+
+**Räume:** Lemniscus kennt die Räume 1–8 und nimmt je Raum und Zeitpunkt nur einen Termin an. Jeder Therapeut (`events.resource`) mit exportierten Terminen bekommt daher einen eigenen Raum, alphabetisch nummeriert; die Zuordnung steht in der Erfolgsmeldung und auf dem Blatt „Räume“ des Protokolls. Gleichzeitige oder überlappende Termine desselben Patienten beim selben Therapeuten (z. B. „KG“ + „Wärme“) werden zu einem Termin über die Gesamtzeit zusammengefasst, die Einzeltermine stehen in den Anmerkungen. Nur wenn sich Termine verschiedener Patienten überschneiden, weicht der spätere (abgesagte zuerst) in einen Raum aus, der keinem Therapeuten gehört. Bei mehr als 8 Therapeuten teilen sich die mit den wenigsten Terminen Raum 8.
+
+**Feldlängen:** Telefonangaben über 30 Zeichen werden auf die erste erkannte Nummer reduziert, Terminbezeichnungen über 50 Zeichen gekürzt. Der vollständige Text steht jeweils in den Anmerkungen, die Anpassung im Protokoll.
 
 **Protokolldatei:** Neben dem Export entsteht immer `<Exportname>_Protokoll.xlsx` (eine vorhandene Datei gleichen Namens wird ersetzt). Jede Auffälligkeit steht in einer eigenen Zeile mit Art (Fehler, Anpassung, Nicht übernommen), Blatt, Excel-Zeile, Patient, Feld, Hinweis, Originalwert, Wert im Export und Quell-ID:
 
@@ -96,6 +100,8 @@ Technisch nutzen beide Exporte dieselbe Pipeline mit zwei Profilen (`PROFILE_REC
 | --- | --- |
 | Übersicht | Anzahl Einträge, Legende, fest gesetzte Werte |
 | Prüfliste | Alles, was manuell geprüft werden sollte (z. B. nicht lesbare Daten, leere Pflichtfelder, verletzte Importregeln, nicht erkannte Telefonnummern, gekürzte Texte, übersprungene Einträge) |
+| Räume | Welcher Raum zu welchem Therapeuten gehört, mit Anzahl Termine |
+| Parallele Termine | Alle parallelen Termine je Therapeut, gruppiert, mit Lösung und Erklärung |
 | Zur Kenntnis | Planmäßige Umwandlungen und Auslassungen (z. B. Telefonformat, ICD-10 statt Diagnosetext, Termine ohne Patient) |
 
 > ⚠️ Auch das Protokoll enthält Gesundheitsdaten und Datenbank-IDs. Es ist nur für die interne Prüfung gedacht.

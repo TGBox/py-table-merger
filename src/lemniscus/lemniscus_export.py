@@ -79,15 +79,21 @@ FILLED_HEADERS = {(sheet, col) for sheet, cols in REQUIRED_COLUMNS.items() for c
 MAX_DIAGNOSIS_LEN = 250
 FORBIDDEN_DIAGNOSIS_CHARS = "<>"
 MIN_DURATION, MAX_DURATION = 10, 840  # Minuten
+MAX_ROOM = 8  # Räume 1..8, je Raum und Zeitpunkt nur ein Termin
+# Nicht in der Vorlage, aber von der Lemniscus-Importprüfung gemeldet
+MAX_PHONE_LEN = 30
+MAX_EVENT_TITLE_LEN = 50
+MAX_PHONE_DIGITS = 15  # längste internationale Rufnummer (E.164)
 MAX_ROWS_IN_HINT = 10  # mehr Zeilennummern passen nicht sinnvoll in die Meldung
 
 # Feste Werte
 FILE_TYPE = "Patient"
 COUNTRY = "DE"
 ACTIVE_STATUS = "Aktiv"
-DEFAULT_ROOM = 1
 DEFAULT_EVENT_TITLE = "Termin"
 GENDER_BY_SALUTATION = {"herr": "m", "frau": "w"}
+
+PHONE_COLUMNS = (("p_tel", "Telefon Privat"), ("p_telge", "Telefon Büro"), ("p_handy", "Telefon Mobil"))
 
 NOTE_TITLE_EVENT_DOC = "Termindokumentation"
 NOTE_TITLE_FINDING = "Befund"
@@ -115,6 +121,7 @@ class LemniscusResult:
     rule_violations: list = field(default_factory=list)  # [(Blatt, Beschreibung, [Excel-Zeilen])]
     protocol_path: str = ""            # Protokolldatei neben dem Export
     review_count: int = 0              # Einträge auf dem Blatt "Prüfliste"
+    rooms: dict = field(default_factory=dict)  # Raum -> Therapeut(en)
 
     @property
     def hints(self) -> list:
@@ -123,6 +130,9 @@ class LemniscusResult:
         if self.protocol_path:
             hints.append(f"Protokoll: {self.review_count} Einträge zur manuellen Prüfung in "
                          f"\u201e{os.path.basename(self.protocol_path)}\u201c (gleicher Ordner).")
+        if self.rooms:
+            hints.append("Raumzuordnung (auch im Protokoll, Blatt \u201eRäume\u201c): "
+                         + "; ".join(f"Raum {room} = {name}" for room, name in self.rooms.items()))
         for sheet, cols in self.missing_required.items():
             for col, count in cols.items():
                 hints.append(f"{sheet}: {count} Zeile(n) ohne Pflichtfeld \u201e{col}\u201c \u2013 "
@@ -175,6 +185,20 @@ def normalize_phone(value):
     if compact.startswith("0"):
         return "+49" + compact[1:]
     return compact  # ohne Vorwahl – nicht raten
+
+
+def fit_phone(value) -> tuple:
+    """(Telefonnummer, Rest): Lemniscus erlaubt höchstens 30 Zeichen. Bei längeren Angaben
+    ("0451 123 (Tochter), 0172 456 nur abends") wird die erste erkennbare Nummer verwendet; der
+    vollständige Text kommt als Rest zurück, damit nichts verloren geht."""
+    phone = normalize_phone(value)
+    if phone is None or len(phone) <= MAX_PHONE_LEN:
+        return phone, None
+    for match in re.finditer(r"(?<![\d+])(?:\+|0)[\d \t/\-().]{4,}\d", phone):
+        number = normalize_phone(match.group())
+        if re.fullmatch(rf"\+\d{{5,{MAX_PHONE_DIGITS}}}", number):
+            return number, phone
+    return None, phone
 
 
 def to_datetime_value(value, with_time: bool):
@@ -305,7 +329,15 @@ def _log_phone(log, source, field, raw, result):
     raw = _val(raw)
     if raw is None:
         return
-    if re.fullmatch(r"\d+", result):
+    if len(normalize_phone(raw)) > MAX_PHONE_LEN:
+        log.add(SHEET_FILES, source, ADJUSTED, field,
+                f"Länger als {MAX_PHONE_LEN} Zeichen \u2013 "
+                + ("nur die erste erkannte Nummer übernommen" if result else "keine Nummer erkannt, Feld bleibt leer")
+                + ", vollständiger Text steht in den Anmerkungen der Akte.", raw, result)
+    elif len(re.sub(r"\D", "", result)) > MAX_PHONE_DIGITS:
+        log.add(SHEET_FILES, source, ERROR, field,
+                "Zu viele Ziffern \u2013 vermutlich mehrere Nummern in einem Feld.", raw, result)
+    elif re.fullmatch(r"\d+", result):
         log.add(SHEET_FILES, source, ADJUSTED, field,
                 "Telefonnummer ohne Vorwahl \u2013 keine Ländervorwahl ergänzt.", raw, result)
     elif not re.fullmatch(r"\+\d+", result):
@@ -398,7 +430,7 @@ def _log_file(log, source, r, row):
     if salutation and row["Geschlecht"] is None:
         log.add(SHEET_FILES, source, ADJUSTED, "Geschlecht",
                 "Geschlecht aus der Anrede nicht ableitbar \u2013 Feld bleibt leer.", salutation)
-    for column, field in (("p_tel", "Telefon Privat"), ("p_telge", "Telefon Büro"), ("p_handy", "Telefon Mobil")):
+    for column, field in PHONE_COLUMNS:
         _log_phone(log, source, field, r.get(column), row[field])
     _log_street(log, source, r, row["Straße"])
     plz = _val(r.get("p_plz"))
@@ -512,6 +544,11 @@ def build_files(tables, numbers, log=None) -> tuple:
         if is_unclear:
             unclear.append(nr)
         _log_recipient(log, source, r.get("rechnungsempfaenger"), recipient, is_unclear)
+        phones, remarks = {}, []
+        for column, field_name in PHONE_COLUMNS:
+            phones[field_name], rest = fit_phone(r.get(column))
+            if rest:
+                remarks.append(f"{field_name}: {rest}")
         rx = diagnoses.get(r["id"])
         diagnosis = diagnosis_text(rx) if rx is not None else None
         if rx is not None:
@@ -530,10 +567,9 @@ def build_files(tables, numbers, log=None) -> tuple:
             "PLZ": _val(r.get("p_plz")),
             "Stadt": _val(r.get("p_ort")),
             "Land": COUNTRY if any(_val(r.get(c)) for c in ("p_street", "p_plz", "p_ort")) else None,
-            "Telefon Privat": normalize_phone(r.get("p_tel")),
-            "Telefon Büro": normalize_phone(r.get("p_telge")),
-            "Telefon Mobil": normalize_phone(r.get("p_handy")),
+            **phones,
             "Email": _val(r.get("p_email")),
+            "Anmerkungen": "\n".join(remarks) or None,
             "Aktiv": True,
             "Status": ACTIVE_STATUS,
             **recipient,
@@ -562,6 +598,194 @@ def _event_prescriptions(tables) -> tuple:
     return result, linked
 
 
+def calendar_rooms(tables, numbers) -> tuple:
+    """Jeder Therapeut (Kalender-Ressource) bekommt einen eigenen Raum, alphabetisch nummeriert.
+
+    Berücksichtigt werden nur Ressourcen mit exportierten Terminen; Termine ohne Ressource bilden
+    einen eigenen Kalender am Ende. Bei mehr als 8 Kalendern teilen sich die mit den wenigsten
+    Terminen den letzten Raum. Gibt (Ressourcen-ID -> Raum, Raum -> Name(n)) zurück."""
+    if "events" not in tables:
+        return {}, {}
+    e = tables["events"]
+    used = pr._col(e, "resource")[pr._col(e, "patient_id").isin(list(numbers))].map(_val)
+    counts = {}
+    for resource in used:
+        resource = _val(resource)
+        counts[resource] = counts.get(resource, 0) + 1
+    names = {}
+    if "resources" in tables:
+        names = dict(zip(tables["resources"]["id"], tables["resources"]["name"]))
+
+    def label(resource):
+        if resource is None:
+            return "ohne Therapeut"
+        return str(_val(names.get(resource)) or f"unbekannter Therapeut (ID {resource})")
+
+    ordered = sorted(counts, key=lambda c: (c is None, label(c).casefold(), str(c)))
+    own_room = ordered
+    if len(ordered) > MAX_ROOM:
+        busiest = sorted(ordered, key=lambda c: -counts[c])[:MAX_ROOM - 1]
+        own_room = [c for c in ordered if c in busiest]
+    rooms = {c: own_room.index(c) + 1 if c in own_room else MAX_ROOM for c in ordered}
+    room_names = {}
+    for resource, room in sorted(rooms.items(), key=lambda item: item[1]):
+        room_names.setdefault(room, []).append(label(resource))
+    return rooms, {room: ", ".join(found) for room, found in room_names.items()}
+
+
+def _interval(row) -> tuple:
+    start = row["Beginn"]
+    return start, start + datetime.timedelta(minutes=max(row["Dauer"] or 0, 1))
+
+
+def _clusters(rows) -> list:
+    """Zusammenhängende Gruppen zeitlich überlappender Termine (nur Gruppen ab 2 Terminen)."""
+    groups, end = [], None
+    for row in sorted((r for r in rows if r["Beginn"] is not None), key=lambda r: r["Beginn"]):
+        start, row_end = _interval(row)
+        if groups and start < end:
+            groups[-1].append(row)
+            end = max(end, row_end)
+        else:
+            groups.append([row])
+            end = row_end
+    return [g for g in groups if len(g) > 1]
+
+
+def _group_by(rows, *keys) -> list:
+    groups = {}
+    for row in rows:
+        groups.setdefault(tuple(row[k] for k in keys), []).append(row)
+    return list(groups.values())
+
+
+def _describe(row) -> str:
+    start, end = _interval(row)
+    return f"{start:%d.%m.%Y %H:%M}\u2013{end:%H:%M} {row['Terminbezeichnung']}"
+
+
+def _merge_group(group, log) -> dict:
+    """Parallele Termine desselben Patienten beim selben Therapeuten -> ein Termin über die Gesamtzeit."""
+    start = min(_interval(r)[0] for r in group)
+    end = max(_interval(r)[1] for r in group)
+    flags = ("Wahrgenommen", "Fertig bearbeitet")
+    differing = [f for f in flags if len({r[f] for r in group}) > 1]
+    same_notes = len({r["Anmerkungen"] for r in group}) == 1
+    lines = [f"Zusammengefasst aus {len(group)} parallelen Terminen:"]
+    for r in group:
+        status = ", ".join(f"{f}: {'ja' if r[f] else 'nein'}" for f in differing)
+        part_start, part_end = _interval(r)
+        lines.append(f"- {part_start:%H:%M}\u2013{part_end:%H:%M} {r['Terminbezeichnung']}"
+                     + (f" ({status})" if status else ""))
+        if not same_notes and r["Anmerkungen"]:
+            lines.append(r["Anmerkungen"])
+    if same_notes and group[0]["Anmerkungen"]:
+        lines.append(group[0]["Anmerkungen"])
+    diagnoses = list(dict.fromkeys(r["Diagnose"] for r in group if r["Diagnose"]))
+    diagnosis = "; ".join(diagnoses) or None
+    if len(diagnoses) > 1 and len(diagnosis) > MAX_DIAGNOSIS_LEN:
+        log.add(SHEET_EVENTS, group[0]["__source"], ADJUSTED, "Diagnose",
+                "Diagnosen der zusammengefassten Termine sind gemeinsam zu lang \u2013 nur die erste übernommen.",
+                diagnosis, diagnoses[0])
+        diagnosis = diagnoses[0]
+    merged = {
+        **group[0], "Beginn": start, "Dauer": int((end - start).total_seconds() // 60),
+        "Terminbezeichnung": " + ".join(dict.fromkeys(r["Terminbezeichnung"] for r in group)),
+        "Diagnose": diagnosis, "Anmerkungen": "\n".join(lines), "__merged": True,
+        "Wahrgenommen": any(r["Wahrgenommen"] for r in group),
+        "Fertig bearbeitet": all(r["Fertig bearbeitet"] for r in group),
+    }
+    for r in group:
+        r["__into"] = merged
+        log.merge_row(SHEET_EVENTS, r["__source"], merged["__source"])
+    log.add(SHEET_EVENTS, merged["__source"], ADJUSTED, None,
+            f"{len(group)} parallele Termine desselben Patienten beim selben Therapeuten zu einem zusammengefasst."
+            + (f" Unterschiedlich war: {', '.join(differing)} \u2013 bitte prüfen." if differing else ""),
+            " | ".join(map(_describe, group)), _describe(merged), info=not differing)
+    return merged
+
+
+def _merge_same_patient(rows, log) -> list:
+    result = []
+    for candidates in _group_by(rows, "Akte Nummer", "__resource", "__cancelled"):
+        groups = _clusters([r for r in candidates if r["Dauer"] is not None])
+        absorbed = {id(r) for group in groups for r in group}
+        result += [r for r in candidates if id(r) not in absorbed]
+        result += [_merge_group(group, log) for group in groups]
+    return result
+
+
+def _assign_spare_rooms(rows, room_names, log):
+    """Übrige Überschneidungen (verschiedene Patienten): Ausweichraum, der keinem Therapeuten gehört,
+    nie der Raum eines Kollegen. Abgesagte Termine weichen zuerst."""
+    spare = [room for room in range(1, MAX_ROOM + 1) if room not in room_names]
+    booked = {}  # (Raum, Tag) -> [Termin]
+
+    def conflicts(room, start, end):
+        found = {id(r): r for day in (start.date(), end.date()) for r in booked.get((room, day), [])}
+        return [r for r in found.values() if start < _interval(r)[1] and end > _interval(r)[0]]
+
+    timed = [row for row in rows if row["Beginn"] is not None]
+    for row in sorted(timed, key=lambda row: (row["__cancelled"], row["Beginn"])):
+        start, end = _interval(row)
+        own = row["Raum"]
+        others = conflicts(own, start, end)
+        if others:
+            partners = "; ".join(f"Akte {r['Akte Nummer']}, {_describe(r)}" for r in others)
+            reason = f"Überschneidet sich in Raum {own} ({room_names[own]}) mit: {partners}"
+            room = next((r for r in spare if not conflicts(r, start, end)), None)
+            if room is None:
+                row["__problem"] = f"{reason}. Kein Ausweichraum frei \u2013 Import lehnt den Termin ab."
+                log.add(SHEET_EVENTS, row["__source"], ERROR, "Raum", row["__problem"], None, own)
+            else:
+                row["Raum"] = room
+                row["__problem"] = f"{reason}. In Ausweichraum {room} gelegt."
+                log.add(SHEET_EVENTS, row["__source"], ADJUSTED, "Raum", row["__problem"], own, room)
+        for day in {start.date(), end.date()}:
+            booked.setdefault((row["Raum"], day), []).append(row)
+
+
+def _resolve_parallel_events(rows, room_names, log) -> list:
+    """Lemniscus lehnt gleiche Startzeiten und Überschneidungen im selben Raum ab.
+
+    1. Gleicher Patient, gleicher Therapeut (z. B. "KG" + "Wärme"): ein Termin, kein Ausweichraum nötig.
+    2. Rest: Ausweichraum. Alle betroffenen Termine stehen gruppiert auf dem Blatt "Parallele Termine"."""
+    groups = [g for same_room in _group_by(rows, "Raum") for g in _clusters(same_room)]
+    original_room = {id(r): r["Raum"] for g in groups for r in g}
+    result = _merge_same_patient(rows, log)
+    _assign_spare_rooms(result, room_names, log)
+    groups.sort(key=lambda g: g[0]["Beginn"])
+    for number, group in enumerate(groups, start=1):
+        for row in group:
+            final = row.get("__into", row)
+            solution, reasons = [], []
+            if final.get("__merged"):
+                solution.append("Zusammengefasst")
+                reasons.append(f"Gleicher Patient, gleicher Therapeut: jetzt ein Termin {_describe(final)}.")
+            if final.get("__problem"):
+                solution.append("Ausweichraum" if final["Raum"] != original_room[id(row)] else "Ungelöst")
+                reasons.append(final["__problem"])
+            start, end = _interval(row)
+            log.add_parallel(number, row["__source"], room_names[original_room[id(row)]], start, end,
+                             row["Terminbezeichnung"], row["__cancelled"], original_room[id(row)], final["Raum"],
+                             " + ".join(solution) or "Unverändert",
+                             " ".join(reasons) or "Behält seinen Raum, der parallele Termin wurde angepasst.")
+    return result
+
+
+def _shorten_title(row, log):
+    title = row["Terminbezeichnung"]
+    if len(title) <= MAX_EVENT_TITLE_LEN:
+        return
+    row["Terminbezeichnung"] = title[:MAX_EVENT_TITLE_LEN - 1].rstrip() + "\u2026"
+    merged = row.get("__merged", False)
+    if not merged:  # sonst stehen die Einzelbezeichnungen schon in den Anmerkungen
+        row["Anmerkungen"] = "\n".join(filter(None, [f"Bezeichnung: {title}", row["Anmerkungen"]]))
+    log.add(SHEET_EVENTS, row["__source"], ADJUSTED, "Terminbezeichnung",
+            f"Länger als {MAX_EVENT_TITLE_LEN} Zeichen \u2013 gekürzt, vollständige Bezeichnung steht in den "
+            "Anmerkungen.", title, row["Terminbezeichnung"], info=merged)
+
+
 def build_events(tables, numbers, log=None) -> tuple:
     """Blatt "Termine". Gibt (DataFrame, Anzahl übersprungener Termine ohne bekannten Patienten) zurück."""
     log = log or Protocol()
@@ -571,6 +795,7 @@ def build_events(tables, numbers, log=None) -> tuple:
     therapists = {}
     if "resources" in tables:
         therapists = dict(zip(tables["resources"]["id"], tables["resources"]["name"]))
+    rooms, room_names = calendar_rooms(tables, numbers)
     prescriptions, linked = _event_prescriptions(tables)
 
     rows, skipped = [], 0
@@ -611,19 +836,28 @@ def build_events(tables, numbers, log=None) -> tuple:
                 duration = (end - start).total_seconds() // 60
         row = {
             "Akte Nummer": numbers[pid],
-            "Terminbezeichnung": _val(r.get("title")) or DEFAULT_EVENT_TITLE,
+            "Terminbezeichnung": str(_val(r.get("title")) or DEFAULT_EVENT_TITLE),
             "Beginn": start,
             "Dauer": int(duration) if pd.notna(duration) else None,
             "Diagnose": diagnosis_text(rx) if rx is not None else None,
-            "Raum": DEFAULT_ROOM,
+            "Raum": rooms[_val(r.get("resource"))],
             "Wahrgenommen": to_bool(r.get("wahrgenommen")),
             "Fertig bearbeitet": to_bool(r.get("abgerechnet")),
             "Anmerkungen": "\n".join(notes) or None,
             "__sort": str(_val(r.get("start")) or ""),
             "__source": source,
+            "__cancelled": to_bool(r.get("abgesagt")),
+            "__resource": _val(r.get("resource")),
         }
         _log_event(log, source, r, row, linked.get(r["id"], []), rx, therapists)
         rows.append(row)
+    rows = _resolve_parallel_events(rows, room_names, log)
+    for row in rows:
+        _shorten_title(row, log)
+    counts = {}
+    for row in rows:
+        counts[row["Raum"]] = counts.get(row["Raum"], 0) + 1
+    log.set_rooms(room_names, counts)
     df = pd.DataFrame(rows, columns=EVENT_COLUMNS + ["__sort", "__source"])
     df = df.sort_values(["Akte Nummer", "__sort"], kind="stable").drop(columns="__sort")
     log.set_rows(SHEET_EVENTS, df.pop("__source"))
@@ -894,7 +1128,7 @@ def export_lemniscus(folder: str, out_path: str) -> LemniscusResult:
     counts = write_lemniscus(sheets, out_path)
     write_protocol(frames, log_path, out_path, folder, missing)
     return LemniscusResult(out_path=out_path, sheet_counts=counts,
-                           protocol_path=log_path, review_count=len(frames[SHEET_REVIEW]),
+                           protocol_path=log_path, review_count=len(frames[SHEET_REVIEW]), rooms=log.room_names,
                            missing_tables=missing,
                            skipped_events=skipped, unparsed_recipients=unclear,
                            missing_required=check_required(sheets),

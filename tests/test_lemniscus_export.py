@@ -177,7 +177,7 @@ class TestLemniscusExport(PatientRecordTestBase):
         self.assertIn("Nicht erschienen", first["Anmerkungen"])
         self.assertEqual(second["Terminbezeichnung"], "KG")
         self.assertEqual(second["Dauer"], 20)
-        self.assertEqual(second["Raum"], 1)
+        self.assertEqual(second["Raum"], 1)          # einziger Therapeut
         self.assertTrue(second["Fertig bearbeitet"])  # abgerechnet
         self.assertIn("Therapeut: Uwe Therapeut", second["Anmerkungen"])
         self.assertIn("Verordnung 152, Termin 1/6", second["Anmerkungen"])
@@ -353,7 +353,7 @@ class TestProtocol(PatientRecordTestBase):
         self.export()
         self.assertEqual(self.result.protocol_path, os.path.join(self.folder, "lemniscus_Protokoll.xlsx"))
         wb = openpyxl.load_workbook(self.result.protocol_path)
-        self.assertEqual(wb.sheetnames, ["Übersicht", "Prüfliste", "Zur Kenntnis"])
+        self.assertEqual(wb.sheetnames, ["Übersicht", "Prüfliste", "Räume", "Parallele Termine", "Zur Kenntnis"])
         self.assertEqual([c.value for c in wb["Prüfliste"][1]], protocol.COLUMNS)
         self.assertTrue(any("lemniscus_Protokoll.xlsx" in h for h in self.result.hints))
         self.assertEqual(self.result.review_count, wb["Prüfliste"].max_row - 1)
@@ -447,6 +447,97 @@ class TestProtocol(PatientRecordTestBase):
         self.assertIn("nicht lesbar", issues('[{"name":'))
         self.assertIn("Adresse nicht erkannt", issues("Tochter zahlt"))
         self.assertIn("keine Rechnungsdaten", issues("[{}]"))
+
+    def test_one_room_per_therapist(self):
+        """Gleichzeitige Termine verschiedener Therapeuten liegen in verschiedenen Räumen."""
+        write_csv(self.folder, "resources", [{"id": "R1", "name": "Uwe"}, {"id": "R2", "name": "Anna"},
+                                             {"id": "R3", "name": "Ohne Termine"}])
+        same = dict(start="2026-01-05 10:20:00", end="2026-01-05 10:40:00")
+        self.change("events", "E2", resource="R2", **same)
+        review = self.export()[protocol.SHEET_REVIEW]
+        self.assertEqual(self.result.rooms, {1: "Anna", 2: "Uwe"})
+        ws = self.workbook["Termine"]
+        rooms = {ws.cell(r, 9).value.split("Therapeut: ")[1].split("\n")[0]: ws.cell(r, 6).value for r in (2, 3)}
+        self.assertEqual(rooms, {"Anna": 1, "Uwe": 2})
+        self.assertNotIn("Raum", review["Feld"].tolist())
+        self.assertTrue(any("Raum 1 = Anna; Raum 2 = Uwe" in h for h in self.result.hints))
+        sheet = pd.read_excel(self.result.protocol_path, sheet_name=protocol.SHEET_ROOMS)
+        self.assertEqual(list(zip(sheet["Raum"], sheet["Therapeut"], sheet["Anzahl Termine"])),
+                         [(1, "Anna", 1), (2, "Uwe", 1)])
+
+    def parallel(self):
+        return pd.read_excel(self.result.protocol_path, sheet_name=protocol.SHEET_PARALLEL, dtype=object)
+
+    def test_same_patient_is_merged(self):
+        """KG + Wärme zur selben Zeit: ein Termin, kein Ausweichraum, Einzeltermine in den Anmerkungen."""
+        self.change("events", "E2", start="2026-01-05 10:30:00", end="2026-01-05 11:00:00", duration="30",
+                    title="Wärme")
+        frames = self.export()
+        ws = self.workbook["Termine"]
+        self.assertEqual(ws.max_row, 2)
+        row = [c.value for c in ws[2]]
+        self.assertEqual((row[1], row[2], row[3], row[5]),
+                         ("KG + Wärme", datetime.datetime(2026, 1, 5, 10, 20), 40, 1))
+        self.assertIn("10:30\u201311:00 Wärme (Wahrgenommen: nein, Fertig bearbeitet: nein)", row[8])
+        self.assertIn("Nicht erschienen", row[8])
+        self.assertTrue(row[6])
+        self.assertFalse(row[7])  # nur fertig, wenn alle Teile abgerechnet sind
+        review = frames[protocol.SHEET_REVIEW]  # Status war unterschiedlich -> prüfen
+        entry = review[review["Hinweis"].str.contains("zusammengefasst")].iloc[0]
+        self.assertEqual(entry["Excel-Zeile"], 2)
+        parallel = self.parallel()
+        self.assertEqual(parallel["Quell-ID"].tolist(), ["E1", "E2"])
+        self.assertEqual(set(parallel["Lösung"]), {"Zusammengefasst"})
+        self.assertEqual(set(parallel["Excel-Zeile"]), {2})
+
+    def test_different_patients_use_spare_room(self):
+        """Verschiedene Patienten: der abgesagte Termin weicht aus, das Protokoll nennt den Partner."""
+        self.change("events", "E1", abgesagt="1")
+        self.change("events", "E2", patient_id="P2", start="2026-01-05 10:30:00", end="2026-01-05 10:50:00")
+        entry = self.find(self.export()[protocol.SHEET_REVIEW], "Termine", "Raum", "E1")
+        self.assertEqual((entry["Art"], entry["Originalwert"], self.exported(entry, "Raum")),
+                         (protocol.ADJUSTED, "1", 2))
+        self.assertIn("Akte 1, 05.01.2026 10:30\u201310:50 KG", entry["Hinweis"])
+        self.assertEqual(self.parallel()["Lösung"].tolist(), ["Ausweichraum", "Unverändert"])
+        rooms = pd.read_excel(self.result.protocol_path, sheet_name=protocol.SHEET_ROOMS)
+        self.assertEqual(rooms["Therapeut"].tolist(), ["Uwe Therapeut", "Ausweichraum"])
+
+    def test_back_to_back_is_no_overlap(self):
+        self.change("events", "E2", start="2026-01-05 10:40:00", end="2026-01-05 11:00:00")
+        self.export()
+        self.assertEqual(self.workbook["Termine"].max_row, 3)
+        self.assertTrue(self.parallel().empty)
+
+    def test_rooms_exhausted(self):
+        """Mehr als 8 Kalender: Raum 8 wird geteilt; Kollision ohne freien Raum ist ein Fehler."""
+        events = [{"id": f"T{i}", "start": "2026-01-05 10:00:00", "duration": "30", "title": "KG",
+                   "resource": f"R{i}", "patient_id": "P1"} for i in range(9)]  # Name 7 und 8 teilen sich Raum 8
+        write_csv(self.folder, "resources", [{"id": f"R{i}", "name": f"Name {i}"} for i in range(9)])
+        write_csv(self.folder, "events", events)
+        review = self.export()[protocol.SHEET_REVIEW]
+        self.assertEqual(self.result.rooms[8], "Name 7, Name 8")
+        entry = self.find(review, "Termine", "Raum", "T8")
+        self.assertEqual((entry["Art"], self.exported(entry, "Raum")), (protocol.ERROR, 8))
+        ws = self.workbook["Termine"]
+        self.assertEqual({ws.cell(r, 6).value for r in range(2, 11)}, set(range(1, 9)))
+
+    def test_event_without_therapist_gets_own_room(self):
+        self.change("events", "E1", resource=None)
+        self.export()
+        self.assertEqual(self.result.rooms, {1: "Uwe Therapeut", 2: "ohne Therapeut"})
+
+    def test_length_limits(self):
+        phone, title = "0351 1234 (Tochter), 0172 999888 nur abends", "Krankengymnastik " * 5
+        self.change("patienten", "P1", p_tel=phone, p_telge="bitte immer nur per E-Mail kontaktieren")
+        self.change("events", "E1", title=title)
+        review = self.export()[protocol.SHEET_REVIEW]
+        entry = self.find(review, "Akten", "Telefon Privat", "P1")
+        self.assertEqual(self.exported(entry, "Telefon Privat"), "+493511234")
+        self.assertIn(phone, self.exported(entry, "Anmerkungen"))
+        self.assertIsNone(self.exported(self.find(review, "Akten", "Telefon Büro", "P1"), "Telefon Büro"))
+        entry = self.find(review, "Termine", "Terminbezeichnung", "E1")
+        self.assertLessEqual(len(self.exported(entry, "Terminbezeichnung")), 50)
+        self.assertIn(title.strip(), self.exported(entry, "Anmerkungen"))
 
     def test_locked_file_writes_nothing(self):
         """Ist das alte Protokoll noch geöffnet, bleibt auch der Export unverändert."""
