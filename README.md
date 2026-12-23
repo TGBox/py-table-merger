@@ -6,9 +6,10 @@ Ein benutzerfreundliches Python-Tool mit grafischer Oberfläche (Tkinter), um zw
 
 ## 🎯 Einsatzzweck
 
-Beim Arbeiten mit Datenbank-Exporten steht man oft vor dem Problem, dass Daten über mehrere Berichte oder Tabellen verteilt sind (z. B. Kundendaten in Tabelle A, Bestellungen in Tabelle B). 
+Beim Arbeiten mit Datenbank-Exporten steht man oft vor dem Problem, dass Daten über mehrere Berichte oder Tabellen verteilt sind (z. B. Kundendaten in Tabelle A, Bestellungen in Tabelle B).
 
 Dieses Tool wurde entwickelt, um **ohne SQL- oder Programmierkenntnisse** und **ohne aufgeblähte Tabellenkalkulationsprogramme**:
+
 * Zwei Datenexporte schnell und präzise über Schlüsselspalten zu verknüpfen (Join).
 * Nur die Spalten auszuwählen, die für den finalen Bericht wirklich relevant sind.
 * Die finale Reihenfolge der Spalten intuitiv festzulegen.
@@ -37,7 +38,7 @@ Dieses Tool wurde entwickelt, um **ohne SQL- oder Programmierkenntnisse** und **
 Erzeugt ohne manuelles Verknüpfen eine Arbeitsmappe mit einem Blatt je Thema. Jedes Blatt beginnt mit *Patienten-Nr, Nachname, Vorname, Geburtsdatum* und ist nach Patient sortiert:
 
 | Blatt | Quelle(n) |
-|---|---|
+| --- | --- |
 | Übersicht | Erstellungszeitpunkt, Anzahl Einträge, Datenschutzhinweis |
 | Patienten | `patienten` |
 | Mögliche Dubletten | `patienten` (+ Termine/Verordnungen/Dokumente je Datensatz als Entscheidungshilfe) |
@@ -49,6 +50,7 @@ Erzeugt ohne manuelles Verknüpfen eine Arbeitsmappe mit einem Blatt je Thema. J
 | Dokumente | `files` (nur Liste – die Dateien selbst sind nicht enthalten) |
 
 **Dubletten-Regeln** (Namen normalisiert: Groß-/Kleinschreibung, Leer-/Bindestriche, Umlaute und Akzente egal). Zusammenhängende Treffer bilden eine Gruppe:
+
 1. Name, Vorname und Geburtsdatum gleich
 2. Gleiches Geburtsdatum, ähnlicher Name (Ähnlichkeit ≥ 85 %, auch vertauschte Vor-/Nachnamen)
 3. Gleiche Versichertennummer (Platzhalter wie `0000000000` werden ignoriert)
@@ -65,7 +67,7 @@ Nur `patienten.csv` ist Pflicht; fehlt eine andere Tabelle, entfällt das betref
 Gleiche Quelle (Ordner mit allen CSV-Tabellen), aber nur drei Blätter und **keine Datenbank-IDs**. Patienten werden über eine **laufende Nr.** (1, 2, 3 … nach Name sortiert) referenziert, die nur innerhalb der Datei gilt:
 
 | Blatt | Inhalt |
-|---|---|
+| --- | --- |
 | Übersicht | Erstellungszeitpunkt, Anzahl Einträge, Datenschutz- und Navigationshinweis |
 | Patienten | Lfd. Nr., persönliche Daten, Anschrift, Kontakt, Versicherung, Angelegt am, Letzter Termin, **Anzahl Termine / Verordnungen / Rechnungen** (ohne stornierte) |
 | Mögliche Dubletten | wie in der Patientenakte, mit Lfd. Nr. statt Patienten-Nr. |
@@ -82,7 +84,7 @@ Technisch nutzen beide Exporte dieselbe Pipeline mit zwei Profilen (`PROFILE_REC
 Überführt den Ordner mit allen CSV-Tabellen in das Importformat der Kundenvorlage (`tests/fixtures/lemniscus/akten-vorlage.xlsx`): Blätter, Spalten, Reihenfolge, Kopf-Formatierung, Spaltenbreiten und Zelltypen (Wahrheitswerte, `dd.mm.yyyy`, `dd.mm.yyyy hh:mm`, Text) wie in der Vorlage. Blau hinterlegte Kopfzellen der Vorlage gelten als Pflichtfelder; leere Pflichtfelder werden nach dem Export gemeldet. Ebenso gemeldet (mit Excel-Zeile, aber nicht verändert) werden Diagnosen über 250 Zeichen oder mit `<`/`>` sowie Termindauern außerhalb von 10–840 Minuten.
 
 | Blatt | Quelle | Zuordnung |
-|---|---|---|
+| --- | --- | --- |
 | Akten | `patienten`, `rezepte` | Nummer = laufende Nr. (alphabetisch), Geschlecht aus Anrede (Herr → m, Frau → w), Straße + Hausnummer, Land `DE`, Telefon im Format `+49…`, Diagnose = neueste Verordnung (Diagnosetext, sonst ICD-10), Aktiv/Status = aktiv, Rechnung-Spalten aus dem abweichenden Rechnungsempfänger (Freitext oder JSON) |
 | Notizen | `events`, `history`, `anatomy_patienten`, `rezepte`, `kartei_*` | Termindokumentation (Zeitpunkt = Terminbeginn), Notizen, Befunde (Körperschema), Therapieberichte, Fragebögen („Frage: Antwort“) |
 | Termine | `events`, `resources`, `rezepte_events`, `rezepte` | Bezeichnung, Beginn, Dauer, Diagnose der zugeordneten Verordnung, Raum = 1, Wahrgenommen, Fertig bearbeitet = abgerechnet, Anmerkungen (Abgesagt/Nicht erschienen/Hausbesuch, Therapeut, Verordnung + Termin der Serie, Bemerkung) |
@@ -91,7 +93,7 @@ Technisch nutzen beide Exporte dieselbe Pipeline mit zwei Profilen (`PROFILE_REC
 **Protokolldatei:** Neben dem Export entsteht immer `<Exportname>_Protokoll.xlsx` (eine vorhandene Datei gleichen Namens wird ersetzt). Jede Auffälligkeit steht in einer eigenen Zeile mit Art (Fehler, Anpassung, Nicht übernommen), Blatt, Excel-Zeile, Patient, Feld, Hinweis, Originalwert, Wert im Export und Quell-ID:
 
 | Blatt | Inhalt |
-|---|---|
+| --- | --- |
 | Übersicht | Anzahl Einträge, Legende, fest gesetzte Werte |
 | Prüfliste | Alles, was manuell geprüft werden sollte (z. B. nicht lesbare Daten, leere Pflichtfelder, verletzte Importregeln, nicht erkannte Telefonnummern, gekürzte Texte, übersprungene Einträge) |
 | Zur Kenntnis | Planmäßige Umwandlungen und Auslassungen (z. B. Telefonformat, ICD-10 statt Diagnosetext, Termine ohne Patient) |
