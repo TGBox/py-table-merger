@@ -2,6 +2,8 @@
 Werte angepasst oder Einträge nicht übernommen wurden – als Grundlage für die manuelle Prüfung.
 
 Blatt "Prüfliste":     alles, was jemand ansehen sollte.
+Blatt "Räume":         welcher Raum in Lemniscus zu welchem Therapeuten gehört.
+Blatt "Parallele Termine": alle zeitgleichen/überlappenden Termine je Therapeut und was damit geschah.
 Blatt "Zur Kenntnis":  planmäßige Umwandlungen (z. B. Telefonformat), normalerweise ohne Handlungsbedarf.
 """
 import datetime
@@ -17,7 +19,14 @@ ADJUSTED = "Anpassung"
 SKIPPED = "Nicht übernommen"
 
 SHEET_REVIEW = "Prüfliste"
+SHEET_ROOMS = "Räume"
+SHEET_PARALLEL = "Parallele Termine"
 SHEET_INFO = "Zur Kenntnis"
+ROOM_COLUMNS = ["Raum", "Therapeut", "Anzahl Termine", "Hinweis"]
+PARALLEL_COLUMNS = [
+    "Gruppe", "Therapeut", "Akte Nummer", "Nachname", "Vorname", "Beginn", "Ende", "Terminbezeichnung", "Abgesagt",
+    "Raum des Therapeuten", "Raum im Export", "Excel-Zeile", "Lösung", "Erklärung", "Quell-ID",
+]
 COLUMNS = [
     "Art", "Blatt", "Excel-Zeile", "Akte Nummer", "Nachname", "Vorname", "Geburtsdatum",
     "Eintrag", "Feld", "Hinweis", "Originalwert", "Wert im Export", "Quelle", "Quell-ID",
@@ -31,8 +40,11 @@ LEGEND = [
     ("Art „Nicht übernommen“", "Der Eintrag fehlt in der Lemniscus-Datei."),
     ("Excel-Zeile", "Zeile im genannten Blatt der Lemniscus-Datei; gilt nur, solange dort nicht umsortiert wurde."),
     ("Quelle / Quell-ID", "CSV-Tabelle und Datensatz-ID, um den Eintrag im Ursprungsexport wiederzufinden."),
+    ("Blatt „Räume“", "Zuordnung Raum \u2192 Therapeut, alphabetisch nach Therapeut."),
+    ("Blatt „Parallele Termine“", "Lemniscus erlaubt je Raum nur einen Termin zur selben Zeit. Termine mit derselben "
+                                  "Gruppe lagen beim selben Therapeuten gleichzeitig oder überschnitten sich."),
     ("Für alle Einträge fest gesetzt", "Akten-Typ „Patient“, Status „Aktiv“, Firmenkontakt „nein“, Land „DE“ "
-                                       "(sobald eine Anschrift vorhanden ist), Raum 1."),
+                                       "(sobald eine Anschrift vorhanden ist)."),
     ("Generell nicht enthalten", "Dokumente/Dateien, Rechnungen und Markierungen im Körperschema."),
 ]
 
@@ -65,6 +77,10 @@ class Protocol:
         self._entries = []  # (info, kind, sheet, Source, field, note, old, new)
         self._rows = {}     # (Blatt, Tabelle, Index) -> Excel-Zeile
         self._sources = {}  # (Blatt, Excel-Zeile) -> Source
+        self._merged = {}   # wie _rows: zusammengefasster Eintrag -> Schlüssel des verbleibenden
+        self._parallel = []
+        self.room_names = {}  # Raum -> Therapeut(en)
+        self._room_counts = {}
         self._errors = set()  # (Blatt, Tabelle, Index, Feld) mit Art "Fehler"
 
     def add(self, sheet, source, kind, field, note, old=None, new=None, info=False):
@@ -77,6 +93,38 @@ class Protocol:
         for row, source in enumerate(sources, start=2):
             self._rows[(sheet, source.table, source.index)] = row
             self._sources[(sheet, row)] = source
+
+    def merge_row(self, sheet, source, into):
+        """source ist in der Exportzeile von into aufgegangen."""
+        self._merged[(sheet, source.table, source.index)] = (sheet, into.table, into.index)
+
+    def _row_of(self, sheet, source):
+        key = (sheet, source.table, source.index)
+        return self._rows.get(self._merged.get(key, key))
+
+    def set_rooms(self, names: dict, counts: dict):
+        self.room_names, self._room_counts = names, counts
+
+    def add_parallel(self, group, source, therapist, start, end, title, cancelled, own_room, room, solution, reason):
+        self._parallel.append((group, source, therapist, start, end, title, cancelled, own_room, room,
+                               solution, reason))
+
+    def _parallel_frame(self, patients: dict) -> pd.DataFrame:
+        rows = []
+        for group, src, therapist, start, end, title, cancelled, own, room, solution, reason in self._parallel:
+            last_name, first_name, _ = patients.get(src.number, (None, None, None))
+            rows.append((group, therapist, src.number, last_name, first_name, start, end, title,
+                         "Ja" if cancelled else "Nein", own, room, self._row_of("Termine", src),
+                         solution, reason, src.id))
+        return pd.DataFrame(rows, columns=PARALLEL_COLUMNS)
+
+    def _room_frame(self) -> pd.DataFrame:
+        rows = []
+        for room in sorted(set(self.room_names) | set(self._room_counts)):
+            name = self.room_names.get(room)
+            hint = None if name else "Gehört keinem Therapeuten, siehe Blatt „Parallele Termine“."
+            rows.append((room, name or "Ausweichraum", self._room_counts.get(room, 0), hint))
+        return pd.DataFrame(rows, columns=ROOM_COLUMNS)
 
     def add_for_row(self, sheet, row, kind, field, note, old=None, new=None):
         """Wie add(), für Prüfungen auf dem fertigen Blatt."""
@@ -91,7 +139,7 @@ class Protocol:
         for is_info, kind, sheet, src, field, note, old, new in self._entries:
             if is_info != info:
                 continue
-            row = None if kind == SKIPPED else self._rows.get((sheet, src.table, src.index))
+            row = None if kind == SKIPPED else self._row_of(sheet, src)
             name = patients.get(src.number, (None, None, None))
             rows.append((kind, sheet, row, src.number, *name, src.label, field, note, old, new,
                          f"{src.table}.csv", src.id))
@@ -102,6 +150,8 @@ class Protocol:
     def frames(self, patients: dict, sheet_order: list) -> dict:
         """Blattname -> DataFrame. patients: Akte Nummer -> (Nachname, Vorname, Geburtsdatum)."""
         return {SHEET_REVIEW: self._frame(False, patients, sheet_order),
+                SHEET_ROOMS: self._room_frame(),
+                SHEET_PARALLEL: self._parallel_frame(patients),
                 SHEET_INFO: self._frame(True, patients, sheet_order)}
 
 
