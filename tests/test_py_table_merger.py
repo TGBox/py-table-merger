@@ -350,6 +350,7 @@ class TestTableMergerApp(unittest.TestCase):
         open(os.path.join(folder, "patienten.csv"), "w").close()
         mock_dir.return_value = folder
         fake_result = MagicMock(sheet_counts={"Akten": 2}, missing_tables=[],
+                                saved_paths=["lemniscus_A.xlsx", "lemniscus_B.xlsx"],
                                 hints=["3 Termine ohne bekannten Patienten wurden übersprungen."])
         with patch("table_merger.py_table_merger.lemniscus_export.export_lemniscus",
                    return_value=fake_result) as mock_export:
@@ -359,6 +360,7 @@ class TestTableMergerApp(unittest.TestCase):
         title, message = mock_info.call_args[0]
         self.assertEqual(title, "Lemniscus Export erstellt")
         self.assertIn("übersprungen", message)
+        self.assertIn("lemniscus_A.xlsx\nlemniscus_B.xlsx", message)
 
     @patch("tkinter.messagebox.showwarning")
     @patch("tkinter.filedialog.asksaveasfilename")

@@ -110,6 +110,40 @@ class _Profile:
 PROFILE = _Profile(title="Lemniscus Export", file_prefix="Lemniscus_Export")
 
 
+@dataclass(frozen=True)
+class Variant:
+    """Umgang mit Terminen, für die weder der eigene noch ein Ausweichraum frei ist."""
+    title: str
+    file_suffix: str
+    description: str
+    use_foreign_rooms: bool
+
+
+VARIANT_MOVE = Variant(
+    "Variante A", "_Variante_A_anderer_Raum",
+    "Überschneidende Termine liegen im freien Raum eines anderen Therapeuten; der richtige Therapeut "
+    "steht in den Anmerkungen des Termins.", True)
+VARIANT_DROP = Variant(
+    "Variante B", "_Variante_B_Termine_weggelassen",
+    "Überschneidende Termine sind nicht in der Lemniscus-Datei und stehen nur im Protokoll.", False)
+VARIANTS = [VARIANT_MOVE, VARIANT_DROP]
+
+
+def variant_path(out_path: str, variant: Variant) -> str:
+    """"Export.xlsx" -> "Export_Variante_A_anderer_Raum.xlsx"."""
+    root, ext = os.path.splitext(out_path)
+    return f"{root}{variant.file_suffix}{ext}"
+
+
+@dataclass
+class ExportedFile:
+    variant: Variant
+    path: str
+    sheet_counts: dict
+    review_count: int
+    affected_events: int
+
+
 @dataclass
 class LemniscusResult:
     out_path: str
@@ -122,12 +156,23 @@ class LemniscusResult:
     protocol_path: str = ""            # Protokolldatei neben dem Export
     review_count: int = 0              # Einträge auf dem Blatt "Prüfliste"
     rooms: dict = field(default_factory=dict)  # Raum -> Therapeut(en)
+    files: list = field(default_factory=list)  # [ExportedFile]; mehr als eine = Varianten
+
+    @property
+    def saved_paths(self) -> list:
+        return [f.path for f in self.files] or [self.out_path]
 
     @property
     def hints(self) -> list:
         """Hinweise für die Erfolgsmeldung in der Oberfläche."""
         hints = []
-        if self.protocol_path:
+        if len(self.files) > 1:
+            for f in self.files:
+                hints.append(f"{f.variant.title}: {f.variant.description} Betroffen: {f.affected_events} Termine, "
+                             f"exportiert: {f.sheet_counts[SHEET_EVENTS]} Termine.")
+            hints.append("Zu jeder Variante gehört ein eigenes Protokoll (Dateiname endet auf \u201e_Protokoll\u201c). "
+                         "Zeilenangaben in dieser Meldung gelten für Variante A.")
+        elif self.protocol_path:
             hints.append(f"Protokoll: {self.review_count} Einträge zur manuellen Prüfung in "
                          f"\u201e{os.path.basename(self.protocol_path)}\u201c (gleicher Ordner).")
         if self.rooms:
@@ -715,45 +760,76 @@ def _merge_same_patient(rows, log) -> list:
     return result
 
 
-def _assign_spare_rooms(rows, room_names, log):
-    """Übrige Überschneidungen (verschiedene Patienten): Ausweichraum, der keinem Therapeuten gehört,
-    nie der Raum eines Kollegen. Abgesagte Termine weichen zuerst."""
-    spare = [room for room in range(1, MAX_ROOM + 1) if room not in room_names]
+def _separate_overlaps(rows, room_names, log, variant) -> list:
+    """Übrige Überschneidungen (verschiedene Patienten) auflösen. Gibt die zu exportierenden Termine zurück.
+
+    Möglichst viele Termine behalten ihren Raum: bei Konflikten bleibt der früher endende, abgesagte
+    Termine weichen zuerst. Für den anderen Termin gilt der Reihe nach:
+    1. Ausweichraum, der keinem Therapeuten gehört
+    2. Variante A: zu dieser Zeit freier Raum eines anderen Therapeuten
+    3. Variante B (oder kein Raum frei): nicht exportieren, nur im Protokoll aufführen"""
     booked = {}  # (Raum, Tag) -> [Termin]
 
     def conflicts(room, start, end):
         found = {id(r): r for day in (start.date(), end.date()) for r in booked.get((room, day), [])}
         return [r for r in found.values() if start < _interval(r)[1] and end > _interval(r)[0]]
 
-    timed = [row for row in rows if row["Beginn"] is not None]
-    for row in sorted(timed, key=lambda row: (row["__cancelled"], row["Beginn"])):
+    def book(row):
         start, end = _interval(row)
-        own = row["Raum"]
-        others = conflicts(own, start, end)
-        if others:
-            partners = "; ".join(f"Akte {r['Akte Nummer']}, {_describe(r)}" for r in others)
-            reason = f"Überschneidet sich in Raum {own} ({room_names[own]}) mit: {partners}"
-            room = next((r for r in spare if not conflicts(r, start, end)), None)
-            if room is None:
-                row["__problem"] = f"{reason}. Kein Ausweichraum frei \u2013 Import lehnt den Termin ab."
-                log.add(SHEET_EVENTS, row["__source"], ERROR, "Raum", row["__problem"], None, own)
-            else:
-                row["Raum"] = room
-                row["__problem"] = f"{reason}. In Ausweichraum {room} gelegt."
-                log.add(SHEET_EVENTS, row["__source"], ADJUSTED, "Raum", row["__problem"], own, room)
         for day in {start.date(), end.date()}:
             booked.setdefault((row["Raum"], day), []).append(row)
 
+    # Erst alle eigenen Räume belegen, damit niemand den Raum eines Kollegen blockiert
+    displaced = []
+    timed = [row for row in rows if row["Beginn"] is not None]
+    for row in sorted(timed, key=lambda r: (r["__cancelled"], _interval(r)[1], r["Beginn"])):
+        others = conflicts(row["Raum"], *_interval(row))
+        if others:
+            displaced.append((row, others))
+        else:
+            book(row)
 
-def _resolve_parallel_events(rows, room_names, log) -> list:
+    usage = {}
+    for row in rows:
+        usage[row["Raum"]] = usage.get(row["Raum"], 0) + 1
+    spare = [room for room in range(1, MAX_ROOM + 1) if room not in room_names]
+    foreign = sorted(room_names, key=lambda room: (usage.get(room, 0), room)) if variant.use_foreign_rooms else []
+    dropped = set()
+    for row, others in sorted(displaced, key=lambda item: (item[0]["__cancelled"], item[0]["Beginn"])):
+        own, therapist = row["Raum"], room_names[row["Raum"]]
+        partners = "; ".join(f"Akte {r['Akte Nummer']}, {_describe(r)}" for r in others)
+        reason = f"Überschneidet sich in Raum {own} ({therapist}) mit: {partners}"
+        room = next((r for r in spare + foreign if not conflicts(r, *_interval(row))), None)
+        if room is None:
+            row["__solution"] = "Nicht exportiert"
+            why = "Kein Raum frei" if variant.use_foreign_rooms else "In dieser Variante weggelassen"
+            row["__problem"] = f"{reason}. {why} \u2013 bitte bei Bedarf von Hand in Lemniscus anlegen."
+            log.add(SHEET_EVENTS, row["__source"], SKIPPED, "Raum", row["__problem"], _describe(row))
+            dropped.add(id(row))
+            continue
+        if room in room_names:
+            row["__solution"], row["__guest"] = "Raum eines anderen Therapeuten", True
+            row["__problem"] = f"{reason}. In den zu dieser Zeit freien Raum {room} ({room_names[room]}) gelegt."
+            warning = (f"ACHTUNG: Termin gehört zu {therapist}, liegt wegen einer Überschneidung "
+                       f"in Raum {room} ({room_names[room]}).")
+            row["Anmerkungen"] = "\n".join(filter(None, [warning, row["Anmerkungen"]]))
+        else:
+            row["__solution"] = "Ausweichraum"
+            row["__problem"] = f"{reason}. In Ausweichraum {room} gelegt."
+        log.add(SHEET_EVENTS, row["__source"], ADJUSTED, "Raum", row["__problem"], own, room)
+        row["Raum"] = room
+        book(row)
+    return [row for row in rows if id(row) not in dropped]
+
+
+def _resolve_parallel_events(rows, room_names, log, variant) -> list:
     """Lemniscus lehnt gleiche Startzeiten und Überschneidungen im selben Raum ab.
 
     1. Gleicher Patient, gleicher Therapeut (z. B. "KG" + "Wärme"): ein Termin, kein Ausweichraum nötig.
-    2. Rest: Ausweichraum. Alle betroffenen Termine stehen gruppiert auf dem Blatt "Parallele Termine"."""
+    2. Rest: siehe _separate_overlaps(), abhängig von der Variante. Alle betroffenen Termine stehen gruppiert auf dem Blatt "Parallele Termine"."""
     groups = [g for same_room in _group_by(rows, "Raum") for g in _clusters(same_room)]
     original_room = {id(r): r["Raum"] for g in groups for r in g}
-    result = _merge_same_patient(rows, log)
-    _assign_spare_rooms(result, room_names, log)
+    result = _separate_overlaps(_merge_same_patient(rows, log), room_names, log, variant)
     groups.sort(key=lambda g: g[0]["Beginn"])
     for number, group in enumerate(groups, start=1):
         for row in group:
@@ -763,11 +839,12 @@ def _resolve_parallel_events(rows, room_names, log) -> list:
                 solution.append("Zusammengefasst")
                 reasons.append(f"Gleicher Patient, gleicher Therapeut: jetzt ein Termin {_describe(final)}.")
             if final.get("__problem"):
-                solution.append("Ausweichraum" if final["Raum"] != original_room[id(row)] else "Ungelöst")
+                solution.append(final["__solution"])
                 reasons.append(final["__problem"])
             start, end = _interval(row)
             log.add_parallel(number, row["__source"], room_names[original_room[id(row)]], start, end,
-                             row["Terminbezeichnung"], row["__cancelled"], original_room[id(row)], final["Raum"],
+                             row["Terminbezeichnung"], row["__cancelled"], original_room[id(row)],
+                             None if final.get("__solution") == "Nicht exportiert" else final["Raum"],
                              " + ".join(solution) or "Unverändert",
                              " ".join(reasons) or "Behält seinen Raum, der parallele Termin wurde angepasst.")
     return result
@@ -786,7 +863,7 @@ def _shorten_title(row, log):
             "Anmerkungen.", title, row["Terminbezeichnung"], info=merged)
 
 
-def build_events(tables, numbers, log=None) -> tuple:
+def build_events(tables, numbers, log=None, variant=None) -> tuple:
     """Blatt "Termine". Gibt (DataFrame, Anzahl übersprungener Termine ohne bekannten Patienten) zurück."""
     log = log or Protocol()
     if "events" not in tables:
@@ -851,13 +928,15 @@ def build_events(tables, numbers, log=None) -> tuple:
         }
         _log_event(log, source, r, row, linked.get(r["id"], []), rx, therapists)
         rows.append(row)
-    rows = _resolve_parallel_events(rows, room_names, log)
+    rows = _resolve_parallel_events(rows, room_names, log, variant or VARIANT_MOVE)
     for row in rows:
         _shorten_title(row, log)
-    counts = {}
+    counts, guests = {}, {}
     for row in rows:
         counts[row["Raum"]] = counts.get(row["Raum"], 0) + 1
-    log.set_rooms(room_names, counts)
+        if row.get("__guest"):
+            guests[row["Raum"]] = guests.get(row["Raum"], 0) + 1
+    log.set_rooms(room_names, counts, guests)
     df = pd.DataFrame(rows, columns=EVENT_COLUMNS + ["__sort", "__source"])
     df = df.sort_values(["Akte Nummer", "__sort"], kind="stable").drop(columns="__sort")
     log.set_rows(SHEET_EVENTS, df.pop("__source"))
@@ -1069,20 +1148,32 @@ def _col_index(letters: str) -> int:
 
 
 def build_lemniscus(tables, log=None) -> tuple:
-    """Alle Blätter (Name -> DataFrame) + Zusatzinfos für das Ergebnis.
+    """Alle Blätter (Name -> DataFrame) + Zusatzinfos für das Ergebnis (Variante A).
     Auffälligkeiten je Eintrag landen im übergebenen Protokoll."""
-    log = log or Protocol()
+    builds, skipped, unclear = _build_variants(tables, log or Protocol(), [VARIANT_MOVE])
+    return builds[0][1], skipped, unclear
+
+
+def _build_variants(tables, base_log, variants) -> tuple:
+    """([(Variante, Blätter, Protokoll)], übersprungene Termine, unklare Rechnungsempfänger).
+
+    Nur die Termine unterscheiden sich; alle anderen Blätter werden einmal gebaut. Gibt es nichts
+    aufzulösen, wären die Varianten gleich – dann entsteht nur die erste."""
     numbers = file_numbers(tables)
-    files, unclear = build_files(tables, numbers, log)
-    events, skipped = build_events(tables, numbers, log)
-    sheets = {
-        SHEET_FILES: files,
-        SHEET_NOTES: build_notes(tables, numbers, log),
-        SHEET_EVENTS: events,
-        SHEET_INSURANCE: build_insurance(tables, numbers, log),
-    }
-    _log_finished_sheets(log, sheets)
-    return sheets, skipped, unclear
+    files, unclear = build_files(tables, numbers, base_log)
+    notes = build_notes(tables, numbers, base_log)
+    insurance = build_insurance(tables, numbers, base_log)
+    builds, skipped = [], 0
+    for variant in variants:
+        # Bei nur einer Variante direkt ins übergebene Protokoll schreiben
+        log = base_log if len(variants) == 1 else base_log.copy()
+        events, skipped = build_events(tables, numbers, log, variant)
+        sheets = {SHEET_FILES: files, SHEET_NOTES: notes, SHEET_EVENTS: events, SHEET_INSURANCE: insurance}
+        _log_finished_sheets(log, sheets)
+        builds.append((variant, sheets, log))
+        if not log.has_variant_solutions():
+            break
+    return builds, skipped, unclear
 
 
 def write_lemniscus(sheets: dict, out_path: str) -> dict:
@@ -1120,15 +1211,24 @@ def export_lemniscus(folder: str, out_path: str) -> LemniscusResult:
     needed = {"events", "resources", "rezepte", "rezepte_events", "history",
               "anatomy", "anatomy_patienten", "kartei", "kartei_history", "kartei_content", "pat_property"}
     missing = [m for m in missing if m in needed]
-    log = Protocol()
-    sheets, skipped, unclear = build_lemniscus(tables, log)
-    log_path = protocol_path(out_path)
-    _ensure_writable(out_path, log_path)
-    frames = log.frames(_patient_names(tables), list(sheets))
-    counts = write_lemniscus(sheets, out_path)
-    write_protocol(frames, log_path, out_path, folder, missing)
-    return LemniscusResult(out_path=out_path, sheet_counts=counts,
-                           protocol_path=log_path, review_count=len(frames[SHEET_REVIEW]), rooms=log.room_names,
+    builds, skipped, unclear = _build_variants(tables, Protocol(), VARIANTS)
+    # Ohne Unterschied zwischen den Varianten bleibt es bei einer Datei mit dem gewählten Namen
+    paths = [out_path] if len(builds) == 1 else [variant_path(out_path, v) for v, _, _ in builds]
+    _ensure_writable(*paths, *map(protocol_path, paths))
+    names = _patient_names(tables)
+    files = []
+    for path, (variant, sheets, log) in zip(paths, builds):
+        frames = log.frames(names, list(sheets))
+        counts = write_lemniscus(sheets, path)
+        affected = log.variant_event_count()
+        info = [(variant.title, f"{variant.description} Betroffene Termine: {affected}, siehe Blatt "
+                                "\u201eParallele Termine\u201c.")] if len(builds) > 1 else []
+        write_protocol(frames, protocol_path(path), path, folder, missing, info)
+        files.append(ExportedFile(variant, path, counts, len(frames[SHEET_REVIEW]), affected))
+    sheets, log = builds[0][1], builds[0][2]
+    return LemniscusResult(out_path=paths[0], sheet_counts=files[0].sheet_counts, files=files,
+                           protocol_path=protocol_path(paths[0]), review_count=files[0].review_count,
+                           rooms=log.room_names,
                            missing_tables=missing,
                            skipped_events=skipped, unparsed_recipients=unclear,
                            missing_required=check_required(sheets),

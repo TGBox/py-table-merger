@@ -90,7 +90,14 @@ Technisch nutzen beide Exporte dieselbe Pipeline mit zwei Profilen (`PROFILE_REC
 | Termine | `events`, `resources`, `rezepte_events`, `rezepte` | Bezeichnung, Beginn, Dauer, Diagnose der zugeordneten Verordnung, Raum = eigener Raum je Therapeut (siehe unten), Wahrgenommen, Fertig bearbeitet = abgerechnet, Anmerkungen (Abgesagt/Nicht erschienen/Hausbesuch, Therapeut, Verordnung + Termin der Serie, Bemerkung) |
 | Versicherung *(Zusatzblatt)* | `patienten` | Krankenkasse, IK, Versichertennummer, -status, privat, zuzahlungsbefreit (bis) |
 
-**Räume:** Lemniscus kennt die Räume 1–8 und nimmt je Raum und Zeitpunkt nur einen Termin an. Jeder Therapeut (`events.resource`) mit exportierten Terminen bekommt daher einen eigenen Raum, alphabetisch nummeriert; die Zuordnung steht in der Erfolgsmeldung und auf dem Blatt „Räume“ des Protokolls. Gleichzeitige oder überlappende Termine desselben Patienten beim selben Therapeuten (z. B. „KG“ + „Wärme“) werden zu einem Termin über die Gesamtzeit zusammengefasst, die Einzeltermine stehen in den Anmerkungen. Nur wenn sich Termine verschiedener Patienten überschneiden, weicht der spätere (abgesagte zuerst) in einen Raum aus, der keinem Therapeuten gehört. Bei mehr als 8 Therapeuten teilen sich die mit den wenigsten Terminen Raum 8.
+**Räume:** Lemniscus kennt die Räume 1–8 und nimmt je Raum und Zeitpunkt nur einen Termin an. Jeder Therapeut (`events.resource`) mit exportierten Terminen bekommt daher einen eigenen Raum, alphabetisch nummeriert; die Zuordnung steht in der Erfolgsmeldung und auf dem Blatt „Räume“ des Protokolls. Gleichzeitige oder überlappende Termine desselben Patienten beim selben Therapeuten (z. B. „KG“ + „Wärme“) werden zu einem Termin über die Gesamtzeit zusammengefasst, die Einzeltermine stehen in den Anmerkungen. Überschneiden sich Termine verschiedener Patienten, weicht einer davon (abgesagte zuerst) in einen Raum aus, der keinem Therapeuten gehört. Bei mehr als 8 Therapeuten teilen sich die mit den wenigsten Terminen Raum 8.
+
+**Varianten:** Ist dafür kein Raum ohne Therapeut frei, entstehen statt einer Datei zwei, jeweils mit eigenem Protokoll (vorhandene Dateien gleichen Namens werden ersetzt):
+
+| Datei | Umgang mit den verbleibenden Überschneidungen |
+| --- | --- |
+| `<Exportname>_Variante_A_anderer_Raum.xlsx` | Der Termin liegt im gerade freien Raum eines anderen Therapeuten, der richtige Therapeut steht in den Anmerkungen. Nur wenn kein Raum frei ist, fehlt der Termin. |
+| `<Exportname>_Variante_B_Termine_weggelassen.xlsx` | Der Termin fehlt und steht nur im Protokoll (Blätter „Prüfliste“ und „Parallele Termine“). Seine Dokumentation bleibt als Notiz erhalten. |
 
 **Feldlängen:** Telefonangaben über 30 Zeichen werden auf die erste erkannte Nummer reduziert, Terminbezeichnungen über 50 Zeichen gekürzt. Der vollständige Text steht jeweils in den Anmerkungen, die Anpassung im Protokoll.
 

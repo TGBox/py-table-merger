@@ -508,18 +508,64 @@ class TestProtocol(PatientRecordTestBase):
         self.assertEqual(self.workbook["Termine"].max_row, 3)
         self.assertTrue(self.parallel().empty)
 
-    def test_rooms_exhausted(self):
-        """Mehr als 8 Kalender: Raum 8 wird geteilt; Kollision ohne freien Raum ist ein Fehler."""
-        events = [{"id": f"T{i}", "start": "2026-01-05 10:00:00", "duration": "30", "title": "KG",
-                   "resource": f"R{i}", "patient_id": "P1"} for i in range(9)]  # Name 7 und 8 teilen sich Raum 8
-        write_csv(self.folder, "resources", [{"id": f"R{i}", "name": f"Name {i}"} for i in range(9)])
-        write_csv(self.folder, "events", events)
-        review = self.export()[protocol.SHEET_REVIEW]
-        self.assertEqual(self.result.rooms[8], "Name 7, Name 8")
-        entry = self.find(review, "Termine", "Raum", "T8")
-        self.assertEqual((entry["Art"], self.exported(entry, "Raum")), (protocol.ERROR, 8))
-        ws = self.workbook["Termine"]
-        self.assertEqual({ws.cell(r, 6).value for r in range(2, 11)}, set(range(1, 9)))
+    def write_therapists(self, count, events):
+        """count Therapeuten R0..; events: (ID, Therapeut, Patient, Beginn, Dauer)."""
+        write_csv(self.folder, "resources", [{"id": f"R{i}", "name": f"Name {i}"} for i in range(count)])
+        write_csv(self.folder, "events", [
+            {"id": i, "start": f"2026-01-05 {start}:00", "duration": str(duration), "title": "KG",
+             "resource": resource, "patient_id": patient, "dokumentation": f"Doku {i}"}
+            for i, resource, patient, start, duration in events])
+
+    def assert_no_overlaps(self, path):
+        df = pd.read_excel(path, sheet_name="Termine").sort_values(["Raum", "Beginn"])
+        end = (df["Beginn"] + pd.to_timedelta(df["Dauer"], unit="m")).groupby(df["Raum"]).shift()
+        self.assertFalse((df["Beginn"] < end).any())
+        return df
+
+    def test_two_variants_when_all_rooms_are_taken(self):
+        """8 Therapeuten, Überschneidung bei Name 0: A nutzt einen fremden freien Raum, B lässt weg."""
+        events = [(f"T{i}", f"R{i}", "P1", f"{8 + i:02d}:00", 30) for i in range(8)]
+        self.write_therapists(8, events + [("X", "R0", "P2", "08:10", 30)])
+        result = lx.export_lemniscus(self.folder, self.out)
+        self.assertEqual([os.path.basename(p) for p in result.saved_paths],
+                         ["lemniscus_Variante_A_anderer_Raum.xlsx", "lemniscus_Variante_B_Termine_weggelassen.xlsx"])
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual([(f.sheet_counts["Termine"], f.affected_events) for f in result.files], [(9, 1), (8, 1)])
+        moved = self.assert_no_overlaps(result.saved_paths[0]).set_index("Akte Nummer").loc[1]
+        self.assertEqual(moved["Raum"], 2)
+        self.assertIn("gehört zu Name 0", moved["Anmerkungen"])
+        dropped = self.assert_no_overlaps(result.saved_paths[1])
+        self.assertNotIn(1, dropped["Akte Nummer"].tolist())
+        self.assertFalse(dropped["Anmerkungen"].astype(str).str.contains("ACHTUNG").any())
+        # Dokumentation des weggelassenen Termins bleibt erhalten
+        notes = pd.read_excel(result.saved_paths[1], sheet_name="Notizen")
+        self.assertTrue(notes["Text"].str.contains("Doku X").any())
+        for path, kind, solution in zip(result.saved_paths, (protocol.ADJUSTED, protocol.SKIPPED),
+                                        ("Raum eines anderen Therapeuten", "Nicht exportiert")):
+            book = pd.read_excel(protocol.protocol_path(path), sheet_name=None, dtype=object)
+            self.assertEqual(self.find(book[protocol.SHEET_REVIEW], "Termine", "Raum", "X")["Art"], kind)
+            parallel = book[protocol.SHEET_PARALLEL].set_index("Quell-ID")["Lösung"].to_dict()
+            self.assertEqual(parallel, {"T0": "Unverändert", "X": solution})
+            self.assertTrue(book["Übersicht"]["Angabe"].astype(str).str.startswith("Variante ").any())
+        self.assertTrue(any(h.startswith("Variante B") for h in result.hints))
+
+    def test_displaced_event_never_blocks_a_colleague(self):
+        """Der fremde Raum muss auch gegenüber späteren Terminen des Kollegen frei sein."""
+        events = [(f"T{i}", f"R{i}", "P1", f"{8 + i:02d}:00", 30) for i in range(8)]
+        events += [("X", "R0", "P2", "08:10", 60), ("Y", "R1", "P1", "08:40", 20)]
+        self.write_therapists(8, events)
+        result = lx.export_lemniscus(self.folder, self.out)
+        df = self.assert_no_overlaps(result.saved_paths[0])
+        self.assertEqual(df[df["Akte Nummer"] == 1]["Raum"].tolist(), [3])
+        self.assertEqual(len(df[df["Raum"] == 2]), 2)
+
+    def test_more_therapists_than_rooms(self):
+        """Mehr als 8 Kalender: Raum 8 wird geteilt; ohne freien Raum fehlt der Termin auch in Variante A."""
+        self.write_therapists(9, [(f"T{i}", f"R{i}", "P1", "10:00", 30) for i in range(9)])
+        result = lx.export_lemniscus(self.folder, self.out)
+        self.assertEqual(result.rooms[8], "Name 7, Name 8")
+        for path in result.saved_paths:
+            self.assertEqual(sorted(self.assert_no_overlaps(path)["Raum"]), list(range(1, 9)))
 
     def test_event_without_therapist_gets_own_room(self):
         self.change("events", "E1", resource=None)
