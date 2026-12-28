@@ -710,9 +710,15 @@ def _describe(row) -> str:
 
 
 def _merge_group(group, log) -> dict:
-    """Parallele Termine desselben Patienten beim selben Therapeuten -> ein Termin über die Gesamtzeit."""
+    """Parallele Termine desselben Patienten beim selben Therapeuten -> ein Kalendereintrag.
+
+    Maßgeblich ist der längste Termin, kürzere Leistungen stehen in den Anmerkungen. Ragt eine Leistung
+    über ihn hinaus (nur teilweise Überschneidung), reicht der Eintrag vom frühesten Beginn bis zum
+    spätesten Ende, damit keine Behandlungszeit verloren geht."""
+    main = max(group, key=lambda r: r["Dauer"])  # bei gleicher Dauer der frühere
     start = min(_interval(r)[0] for r in group)
     end = max(_interval(r)[1] for r in group)
+    extended = (start, end) != _interval(main)
     flags = ("Wahrgenommen", "Fertig bearbeitet")
     differing = [f for f in flags if len({r[f] for r in group}) > 1]
     same_notes = len({r["Anmerkungen"] for r in group}) == 1
@@ -729,13 +735,14 @@ def _merge_group(group, log) -> dict:
     diagnoses = list(dict.fromkeys(r["Diagnose"] for r in group if r["Diagnose"]))
     diagnosis = "; ".join(diagnoses) or None
     if len(diagnoses) > 1 and len(diagnosis) > MAX_DIAGNOSIS_LEN:
-        log.add(SHEET_EVENTS, group[0]["__source"], ADJUSTED, "Diagnose",
-                "Diagnosen der zusammengefassten Termine sind gemeinsam zu lang \u2013 nur die erste übernommen.",
-                diagnosis, diagnoses[0])
+        log.add(SHEET_EVENTS, main["__source"], ADJUSTED, "Diagnose",
+                "Diagnosen der zusammengefassten Termine sind gemeinsam zu lang \u2013 nur die erste übernommen, "
+                "alle stehen in den Anmerkungen.", diagnosis, diagnoses[0])
+        lines.append(f"Diagnosen: {diagnosis}")
         diagnosis = diagnoses[0]
     merged = {
-        **group[0], "Beginn": start, "Dauer": int((end - start).total_seconds() // 60),
-        "Terminbezeichnung": " + ".join(dict.fromkeys(r["Terminbezeichnung"] for r in group)),
+        **main, "Beginn": start, "Dauer": int((end - start).total_seconds() // 60),
+        "Terminbezeichnung": " + ".join(dict.fromkeys(r["Terminbezeichnung"] for r in [main] + group)),
         "Diagnose": diagnosis, "Anmerkungen": "\n".join(lines), "__merged": True,
         "Wahrgenommen": any(r["Wahrgenommen"] for r in group),
         "Fertig bearbeitet": all(r["Fertig bearbeitet"] for r in group),
@@ -745,8 +752,10 @@ def _merge_group(group, log) -> dict:
         log.merge_row(SHEET_EVENTS, r["__source"], merged["__source"])
     log.add(SHEET_EVENTS, merged["__source"], ADJUSTED, None,
             f"{len(group)} parallele Termine desselben Patienten beim selben Therapeuten zu einem zusammengefasst."
+            + (" Sie überschnitten sich nur teilweise, der Eintrag umfasst den gesamten Zeitraum "
+               "\u2013 bitte prüfen." if extended else "")
             + (f" Unterschiedlich war: {', '.join(differing)} \u2013 bitte prüfen." if differing else ""),
-            " | ".join(map(_describe, group)), _describe(merged), info=not differing)
+            " | ".join(map(_describe, group)), _describe(merged), info=not (differing or extended))
     return merged
 
 
