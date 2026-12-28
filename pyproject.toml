@@ -20,8 +20,12 @@ dependencies = [
     "requests>=2.28.0",
     "pandas",
     "openpyxl",
-    "xlsxwriter"
+    "xlsxwriter",
+    "pyinstaller"
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.uv]
+link-mode = "copy"
