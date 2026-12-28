@@ -477,7 +477,7 @@ class TestProtocol(PatientRecordTestBase):
         self.assertEqual(ws.max_row, 2)
         row = [c.value for c in ws[2]]
         self.assertEqual((row[1], row[2], row[3], row[5]),
-                         ("KG + Wärme", datetime.datetime(2026, 1, 5, 10, 20), 40, 1))
+                         ("Wärme + KG", datetime.datetime(2026, 1, 5, 10, 20), 40, 1))
         self.assertIn("10:30\u201311:00 Wärme (Wahrgenommen: nein, Fertig bearbeitet: nein)", row[8])
         self.assertIn("Nicht erschienen", row[8])
         self.assertTrue(row[6])
@@ -489,6 +489,49 @@ class TestProtocol(PatientRecordTestBase):
         self.assertEqual(parallel["Quell-ID"].tolist(), ["E1", "E2"])
         self.assertEqual(set(parallel["Lösung"]), {"Zusammengefasst"})
         self.assertEqual(set(parallel["Excel-Zeile"]), {2})
+
+    def test_shorter_service_within_longest_appointment(self):
+        """Kürzere Leistung innerhalb des längsten Termins: genau ein Eintrag mit dessen Zeiten."""
+        self.change("events", "E1", start="2026-01-05 14:15:00", end="2026-01-05 14:40:00", duration="25",
+                    title="Wärme", wahrgenommen="1", abgerechnet="t")
+        self.change("events", "E2", start="2026-01-05 14:00:00", end="2026-01-05 14:50:00", duration="50",
+                    title="Behandlung", wahrgenommen="1", nicht_wahrgenommen=None, abgerechnet="t")
+        frames = self.export()
+        ws = self.workbook["Termine"]
+        self.assertEqual(ws.max_row, 2)
+        row = [c.value for c in ws[2]]
+        self.assertEqual((row[1], row[2], row[3]), ("Behandlung + Wärme", datetime.datetime(2026, 1, 5, 14, 0), 50))
+        self.assertIn("14:15\u201314:40 Wärme", row[8])
+        hints = frames[protocol.SHEET_REVIEW]["Hinweis"].astype(str)
+        self.assertFalse(hints.str.contains("zusammengefasst").any())  # eindeutig -> nur "Zur Kenntnis"
+
+    def test_partial_overlap_keeps_whole_time_and_longest_title_first(self):
+        self.change("events", "E1", start="2026-01-05 14:00:00", end="2026-01-05 14:20:00", title="Wärme",
+                    wahrgenommen="1", abgerechnet="t")
+        self.change("events", "E2", start="2026-01-05 14:10:00", end="2026-01-05 14:50:00", duration="40",
+                    title="Behandlung", wahrgenommen="1", nicht_wahrgenommen=None, abgerechnet="t")
+        review = self.export()[protocol.SHEET_REVIEW]
+        row = [c.value for c in self.workbook["Termine"][2]]
+        self.assertEqual((row[1], row[2], row[3]), ("Behandlung + Wärme", datetime.datetime(2026, 1, 5, 14, 0), 50))
+        self.assertTrue(review["Hinweis"].astype(str).str.contains("nur teilweise").any())
+
+    def test_merged_services_survive_title_and_diagnosis_limits(self):
+        """Gekürzte Bezeichnung/Diagnose: alle Angaben stehen vollständig in den Anmerkungen."""
+        long_title, texts = "Manuelle Therapie mit ausführlicher Bezeichnung", ("a" * 200, "b" * 200)
+        write_csv(self.folder, "rezepte", [
+            {"id": f"Z{i}", "patienten_id": "P1", "rezeptnr": f"15{i}", "datum": "2025-12-20", "diagnose": text,
+             "icd10_1": None, "icd10_2": None} for i, text in enumerate(texts)])
+        write_csv(self.folder, "rezepte_events", [
+            {"id": "1", "patienten_id": "P1", "events_id": "E1", "rezepte_id": "Z0"},
+            {"id": "2", "patienten_id": "P1", "events_id": "E2", "rezepte_id": "Z1"}])
+        self.change("events", "E1", title=long_title)
+        self.change("events", "E2", start="2026-01-05 10:20:00", end="2026-01-05 10:40:00", title="Heiße Rolle")
+        self.export()
+        row = [c.value for c in self.workbook["Termine"][2]]
+        self.assertLessEqual(len(row[1]), 50)
+        self.assertLessEqual(len(row[4]), 250)
+        for text in (long_title, "Heiße Rolle", *texts):
+            self.assertIn(text, row[8])
 
     def test_different_patients_use_spare_room(self):
         """Verschiedene Patienten: der abgesagte Termin weicht aus, das Protokoll nennt den Partner."""
